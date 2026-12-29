@@ -21,6 +21,7 @@ static void transfers(void)
     memset(d.eptype, EP_UNKNOWN, sizeof(d.eptype));
     d.eptype[17] = d.eptype[1] = USBDEVFS_URB_TYPE_ISO;
     conn_t c = { .sock = pair[0], .d = &d, .alive = 1,
+        .completion_lock = PTHREAD_MUTEX_INITIALIZER,
         .send_lock = PTHREAD_MUTEX_INITIALIZER, .list_lock = PTHREAD_MUTEX_INITIALIZER };
     uint8_t h[48] = {0}, frames[129 * 16] = {0}, reply[48 + sizeof(frames)];
     put32(h, CMD_SUBMIT);
@@ -66,6 +67,46 @@ static void transfers(void)
     on_reaped(&c,c.pending->urbs[0]);
     assert(!read_full(pair[1],reply,48) && get32(reply)==RET_UNLINK);
     assert(!c.npending);
+    // The buffer may contain holes. usbfs receives packed packets, but the
+    // client must get its original offsets and only actual bytes back.
+    put32(h+32,2);
+    put32(h+24,8);
+    put32(frames+4,3);
+    put32(frames+16,6);
+    put32(frames+20,2);
+    assert(!write_full(pair[1],frames,32));
+    assert(!handle_submit(&c,h));
+    struct usbdevfs_urb *u = c.pending->urbs[0];
+    assert(u->buffer_length == 5);
+    memcpy(u->buffer,"abXcd",5);
+    u->iso_frame_desc[0].actual_length = 2;
+    u->iso_frame_desc[1].actual_length = 2;
+    on_reaped(&c,u);
+    assert(!read_full(pair[1],reply,84));
+    assert(get32(reply+24)==4 && !memcmp(reply+48,"abcd",4));
+    assert(get32(reply+68)==6 && get32(reply+76)==2);
+    put32(h+12,0);
+    assert(!write_full(pair[1],"abcXXXde",8));
+    assert(!write_full(pair[1],frames,32));
+    assert(!handle_submit(&c,h));
+    u = c.pending->urbs[0];
+    assert(u->buffer_length==5 && !memcmp(u->buffer,"abcde",5));
+    on_reaped(&c,u);
+    assert(!read_full(pair[1],reply,80));
+
+    put32(h+16,0);
+    put32(h+32,UINT32_MAX);
+    assert(handle_submit(&c,h)<0); // wLength mismatch
+    h[46] = 8;
+    h[40] = 0x80;
+    assert(handle_submit(&c,h)<0); // direction mismatch
+    put32(h+12,1);
+    assert(!handle_submit(&c,h));
+    u = c.pending->urbs[0];
+    memcpy((char *)u->buffer+8,"test",4);
+    u->actual_length = 4;
+    on_reaped(&c,u);
+    assert(!read_full(pair[1],reply,52) && !memcmp(reply+48,"test",4));
     c.npending = 128;
     assert(handle_submit(&c,h)<0);
     close(pair[0]); close(pair[1]);

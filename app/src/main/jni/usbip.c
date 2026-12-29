@@ -1,7 +1,7 @@
 /*
  * Minimal USB/IP server (protocol 1.1.1) for Android, no root.
  *
- * The Java side opens each USB device through UsbManager and hands us the
+ * The Java side opens the tracker through UsbManager and hands us the
  * usbdevfs file descriptor. We serve OP_REQ_DEVLIST / OP_REQ_IMPORT on TCP
  * 3240 and forward CMD_SUBMIT / CMD_UNLINK as async usbdevfs URBs. Unlike the
  * Java UsbRequest API this supports isochronous endpoints (UVC cameras).
@@ -15,7 +15,6 @@
 #include <pthread.h>
 #include <poll.h>
 #include <errno.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,6 +138,7 @@ static void parse_desc(usbdev *d)
     }
 }
 
+#ifdef __ANDROID__
 static int get_active_config(int fd)
 {
     uint8_t v = 0;
@@ -147,6 +147,8 @@ static int get_active_config(int fd)
         .wLength = 1, .timeout = 1000, .data = &v };
     return ioctl(fd, USBDEVFS_CONTROL, &ct) == 1 ? v : -1;
 }
+
+#endif
 
 static void claim_all(usbdev *d)
 {
@@ -198,14 +200,12 @@ typedef struct uctx {
 typedef struct {
     int sock, fd;
     usbdev *d;
-    pthread_mutex_t send_lock, list_lock;
+    pthread_mutex_t send_lock, list_lock, completion_lock;
     uctx *pending;
     int npending;
     atomic_int alive;
     size_t queued;
-    /* stats, logged periodically by the reaper */
-    unsigned long n_sub, n_done, n_err, bytes_in;
-    int last_err, last_err_ep, log_errs;
+    unsigned long n_sub;
 
 } conn_t;
 
@@ -317,6 +317,7 @@ static int intercept_control(conn_t *c, const uint8_t *s, int *status)
     uint16_t wValue = s[2] | s[3] << 8, wIndex = s[4] | s[5] << 8;
 
     if (s[0] == 0x00 && s[1] == 9) {                       /* SET_CONFIGURATION */
+        if (wValue > 255 || wIndex || s[6] || s[7]) { *status = -EINVAL; return 1; }
         release_all(d);
         unsigned int cfg = wValue;
         *status = ioctl(d->fd, USBDEVFS_SETCONFIGURATION, &cfg) < 0 ? -errno : 0;
@@ -327,6 +328,7 @@ static int intercept_control(conn_t *c, const uint8_t *s, int *status)
         return 1;
     }
     if (s[0] == 0x01 && s[1] == 11) {                      /* SET_INTERFACE */
+        if (wValue > 255 || wIndex > 255 || s[6] || s[7]) { *status = -EINVAL; return 1; }
         struct usbdevfs_setinterface si = { .interface = wIndex, .altsetting = wValue };
         *status = ioctl(d->fd, USBDEVFS_SETINTERFACE, &si) < 0 ? -errno : 0;
         logmsg("SET_INTERFACE if=%u alt=%u -> %d", wIndex, wValue, *status);
@@ -499,6 +501,8 @@ static int handle_submit(conn_t *c, const uint8_t *h)
 static void handle_unlink(conn_t *c, const uint8_t *h)
 {
     uint32_t seq = get32(h + 4), target = get32(h + 20);
+    // A late unlink must not overtake the response of an already reaped URB.
+    pthread_mutex_lock(&c->completion_lock);
     int found = 0;
     pthread_mutex_lock(&c->list_lock);
     for (uctx *x = c->pending; x; x = x->next) {
@@ -512,6 +516,7 @@ static void handle_unlink(conn_t *c, const uint8_t *h)
     }
     pthread_mutex_unlock(&c->list_lock);
     if (!found) send_ret_unlink(c, seq, 0);
+    pthread_mutex_unlock(&c->completion_lock);
 }
 
 static void on_reaped(conn_t *c, struct usbdevfs_urb *u)
@@ -543,7 +548,9 @@ static void *reaper_thread(void *arg)
                 if (errno == EAGAIN || errno == EINTR) break;
                 goto done;
             }
+            pthread_mutex_lock(&c->completion_lock);
             on_reaped(c, u);
+            pthread_mutex_unlock(&c->completion_lock);
         }
     }
 done:
@@ -557,15 +564,22 @@ static void run_attached(int sock, usbdev *d)
     conn_t c = { .sock = sock, .fd = d->fd, .d = d, .alive = 1 };
     pthread_mutex_init(&c.send_lock, NULL);
     pthread_mutex_init(&c.list_lock, NULL);
+    pthread_mutex_init(&c.completion_lock, NULL);
     claim_all(d);
 
-    long n_submit = 0;
+    unsigned long n_submit = 0;
     pthread_t reaper;
     if (pthread_create(&reaper, NULL, reaper_thread, &c)) goto cleanup;
 
     uint8_t h[48];
+    struct timespec now;
+    time_t second = 0;
+    unsigned commands = 0;
     while (c.alive) {
         if (read_full(sock, h, sizeof(h)) < 0) break;
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) break;
+        if (second != now.tv_sec) { second = now.tv_sec; commands = 0; }
+        if (++commands > 16384) break;
         if (get32(h + 12) > 1 || get32(h + 16) > 15) break;
         uint32_t cmd = get32(h);
         if (cmd == CMD_SUBMIT) {
@@ -596,7 +610,8 @@ cleanup:
     }
     pthread_mutex_destroy(&c.send_lock);
     pthread_mutex_destroy(&c.list_lock);
-    logmsg("%s: detached (%ld transfers)", d->busid, n_submit);
+    pthread_mutex_destroy(&c.completion_lock);
+    logmsg("%s: detached (%lu transfers)", d->busid, n_submit);
 }
 
 /* One worker owns the listening socket and the sole USB session.
