@@ -223,6 +223,7 @@ pub fn run(ip: Ipv4Addr, method: u8, cancel: Arc<AtomicBool>, tx: &Sender<Event>
         return Err(IO_ERROR);
     }
     let addr = SocketAddr::from((ip, if method == 0 { 3240 } else { 3241 }));
+    let _client = driver::pin_client().map_err(|_| "usbip-win2のファイルを開けません")?;
     if driver::probe() != Driver::Ready {
         return Err("usbip-win2の検証に失敗しました");
     }
@@ -338,6 +339,44 @@ mod tests {
             ("127.", "128."),
         ] {
             assert!(!owner.matches(&info.replace(a, b)));
+        }
+    }
+    #[test]
+    fn list_on_all_transports() {
+        for method in 0..=2 {
+            let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let addr = server.local_addr().unwrap();
+            let t = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                let mut packet = [0; 328];
+                packet[..12].copy_from_slice(&[1, 17, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1]);
+                packet[312..316].copy_from_slice(&[11, 180, 3, 33]);
+                packet[268..271].copy_from_slice(b"1-2");
+                packet[303] = 1;
+                packet[307] = 2;
+                packet[323] = 1;
+                let mut request = [0; 8];
+                if method == 0 {
+                    stream.read_exact(&mut request).unwrap();
+                    stream.write_all(&packet).unwrap();
+                } else {
+                    let mut wire = [0; RECORD];
+                    let mut decoded = [0; BLOCK];
+                    stream.read_exact(&mut wire[..HEADER + 8]).unwrap();
+                    let mut rx = Codec::new(method.into(), false).unwrap();
+                    assert_eq!(rx.decode(&wire[..HEADER + 8], &mut decoded).unwrap(), 8);
+                    request.copy_from_slice(&decoded[..8]);
+                    let mut tx = Codec::new(method.into(), true).unwrap();
+                    for chunk in packet.chunks(123) {
+                        let n = tx.encode(chunk, &mut wire).unwrap();
+                        stream.write_all(&wire[..n]).unwrap();
+                    }
+                }
+                assert_eq!(request, [1, 17, 128, 5, 0, 0, 0, 0]);
+            });
+            assert_eq!(list(addr, method).unwrap(), "1-2");
+            t.join().unwrap();
         }
     }
     #[test]

@@ -17,7 +17,21 @@ final class Lan {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final NsdManager nsd;
     private final ConnectivityManager networks;
-    private final IntConsumer count;
+    private final Context app;
+    private String local;
+    private IntConsumer count = n -> {};
+    private static Lan instance;
+    private int owners;
+
+    static Lan get(Context context) {
+        if (instance == null) instance = new Lan(context.getApplicationContext());
+        return instance;
+    }
+
+    void listen(IntConsumer change) {
+        count = change;
+        count.accept(computers().length);
+    }
     private final Map<String, Set<String>> peers = new HashMap<>();
     private final Map<String, NsdServiceInfo> pending = new LinkedHashMap<>();
     private final Map<String, NsdServiceInfo> seen = new HashMap<>();
@@ -29,10 +43,10 @@ final class Lan {
     private boolean running;
     private long refreshAt;
 
-    Lan(Context context, IntConsumer count) {
+    private Lan(Context context) {
+        app = context;
         nsd = context.getSystemService(NsdManager.class);
         networks = context.getSystemService(ConnectivityManager.class);
-        this.count = count;
     }
 
     String[] computers() {
@@ -46,25 +60,27 @@ final class Lan {
     }
 
     void start() {
+        if (owners++ != 0) return;
         running = true;
         tick.run();
     }
 
     void stop() {
+        if (--owners != 0) return;
         running = false;
         main.removeCallbacks(tick);
         resetSearch();
         withdraw();
     }
 
-    private Network wifi() {
-        Network net = networks.getActiveNetwork();
+    static String wifiAddress(Context context, Network net) {
+        ConnectivityManager networks = context.getSystemService(ConnectivityManager.class);
         if (net == null) return null;
         NetworkCapabilities caps = networks.getNetworkCapabilities(net);
         LinkProperties props = networks.getLinkProperties(net);
         if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || props == null) return null;
         for (LinkAddress a : props.getLinkAddresses())
-            if (Policy.privateIp(a.getAddress().getHostAddress())) return net;
+            if (Policy.privateIp(a.getAddress().getHostAddress())) return a.getAddress().getHostAddress();
         return null;
     }
 
@@ -72,8 +88,11 @@ final class Lan {
         public void run() {
             if (!running) return;
             try {
-                Network next = wifi();
-                if (!Objects.equals(network, next)) {
+                Network next = networks.getActiveNetwork();
+                String ip = wifiAddress(app, next);
+                if (ip == null) next = null;
+                if (!Objects.equals(network, next) || !Objects.equals(ip, local)) {
+                    local = ip;
                     resetSearch();
                     withdraw();
                     network = next;

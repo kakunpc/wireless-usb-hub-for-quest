@@ -4,6 +4,8 @@ import android.app.*;
 import android.content.*;
 import android.hardware.usb.*;
 import android.net.wifi.WifiManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.*;
 import java.util.concurrent.*;
 
@@ -17,6 +19,13 @@ public class UsbIpService extends Service {
     private UsbManager usb;
     private String pc, path;
     private int method;
+    private Network link;
+    private String local;
+
+    @Override public void onCreate() {
+        super.onCreate();
+        Lan.get(this).start();
+    }
     private PowerManager.WakeLock cpu;
     private WifiManager.WifiLock wifi;
     private PendingIntent request;
@@ -52,6 +61,9 @@ public class UsbIpService extends Service {
         method = intent.getIntExtra("method", 0);
         if (method < 0 || method >= Policy.MODES.length) return finish("転送方式エラー");
         activeMode = method;
+        link = getSystemService(ConnectivityManager.class).getActiveNetwork();
+        local = Lan.wifiAddress(this, link);
+        if (local == null) return finish("プライベートIPv4のWi-Fiに接続してください");
         usb = getSystemService(UsbManager.class);
         try {
             for (UsbDevice d : usb.getDeviceList().values()) {
@@ -87,7 +99,7 @@ public class UsbIpService extends Service {
                     UsbDeviceConnection connection = usb.openDevice(d);
                     if (connection != null) {
                         try {
-                            ok = Native.start(connection.getFileDescriptor(), connection.getRawDescriptors(), path, pc, method);
+                            ok = Native.start(connection.getFileDescriptor(), connection.getRawDescriptors(), path, pc, method, local);
                         } finally { connection.close(); } // native owns a duplicate
                     }
                 }
@@ -111,10 +123,15 @@ public class UsbIpService extends Service {
 
     private void monitor() {
         if (closed) return;
+        if (!link.equals(getSystemService(ConnectivityManager.class).getActiveNetwork())
+                || !local.equals(Lan.wifiAddress(this, link))) {
+            finish("Wi-Fiが変更されました。許可PCを再確認してください");
+            return;
+        }
         int state = Native.state();
         connectionState = state;
         if (state == 0 || !tracker(usb.getDeviceList().get(path))) { finish("切断"); return; }
-        status = (state == 2 ? "PC接続中" : "接続待ち") + " · " + pc + " · " + Policy.MODES[method] + "\nVIVE Facial Tracker " + path;
+        status = (state == 2 ? "PC接続中" : "接続待ち") + " · " + pc + " · " + Policy.MODES[method] + "\nQuest " + local + "\nVIVE Facial Tracker " + path;
         main.postDelayed(this::monitor, 500);
     }
 
@@ -135,6 +152,7 @@ public class UsbIpService extends Service {
         if (!status.startsWith("停止中")) status = "停止中";
         connectionState = 0;
         running = false;
+        Lan.get(this).stop();
         super.onDestroy();
     }
 

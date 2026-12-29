@@ -833,15 +833,17 @@ static void stop_server(void)
     started = 0;
 }
 
-static int start_server(usbdev *d, const char *pc, uint16_t port)
+static int start_server(usbdev *d, const char *pc, uint16_t port, const char *local)
 {
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
+    if (!local || inet_pton(AF_INET, local, &addr.sin_addr) != 1 || !addr.sin_addr.s_addr)
+        return 0;
     if (started || !parse_pc(pc, &allowed) || d->vid != 0xbb4 || d->pid != 0x321 || !d->numif)
         return 0;
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return 0;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
     if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) || listen(s, 2)) {
         close(s);
         return 0;
@@ -861,9 +863,9 @@ static int start_server(usbdev *d, const char *pc, uint16_t port)
 
 #ifdef __ANDROID__
 JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
-        JNIEnv *env, jclass cls, jint fd, jbyteArray desc, jstring name, jstring pc, jint method)
+        JNIEnv *env, jclass cls, jint fd, jbyteArray desc, jstring name, jstring pc, jint method, jstring local)
 {
-    if (method < 0 || method > 2) return JNI_FALSE;
+    if (!local || method < 0 || method > 2) return JNI_FALSE;
     if (!desc || !name || !pc || fd < 0 || started) return JNI_FALSE;
     usbdev d = { .desclen = (*env)->GetArrayLength(env, desc) };
     if (d.desclen < 18 || d.desclen > (1 << 20)) return JNI_FALSE;
@@ -886,7 +888,9 @@ JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
     if (!ip) { free(d.desc); return JNI_FALSE; }
     d.fd = dup(fd);
     tunnel_method = method;
-    int ok = d.fd >= 0 && start_server(&d, ip, method ? 3241 : 3240);
+    const char *bind_ip = (*env)->GetStringUTFChars(env, local, NULL);
+    int ok = d.fd >= 0 && start_server(&d, ip, method ? 3241 : 3240, bind_ip);
+    if (bind_ip) (*env)->ReleaseStringUTFChars(env, local, bind_ip);
     (*env)->ReleaseStringUTFChars(env, pc, ip);
     if (!ok) {
         if (d.fd >= 0) close(d.fd);

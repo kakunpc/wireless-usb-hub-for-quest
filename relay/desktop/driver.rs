@@ -164,9 +164,28 @@ pub fn install() -> io::Result<Driver> {
     result
 }
 
+fn install_dir() -> io::Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("ProgramFiles").ok_or(io::ErrorKind::NotFound)?)
+            .join("USBip"),
+    )
+}
+
+// Acquire before signature checks; prevent a concurrent replacement between
+// validation, attach, ownership checks and the final scoped detach.
+pub fn pin_client() -> io::Result<[File; 2]> {
+    let root = install_dir()?;
+    let open = |name: &str| {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(root.join(name))
+    };
+    Ok([open("usbip.exe")?, open("libusbip.dll")?])
+}
+
 pub fn usbip(args: &[&str]) -> io::Result<String> {
-    let dir = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(io::ErrorKind::NotFound)?)
-        .join("USBip");
+    let dir = install_dir()?;
     capture(
         Command::new(dir.join("usbip.exe"))
             .args(args)

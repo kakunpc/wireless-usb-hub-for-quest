@@ -13,6 +13,7 @@ function Get-DriverState {
         if (Test-Path -LiteralPath "$root\$key") { return 'conflict' }
     }
     $folder = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'USBip'
+    if ((Join-Path $env:ProgramFiles 'USBip') -ne $folder) { return 'invalid' }
     $ude = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\usbip2_ude'
     $filter = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\usbip2_filter'
     if (!(Test-Path -LiteralPath $entry)) {

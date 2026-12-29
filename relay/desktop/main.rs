@@ -503,6 +503,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 }
 
 fn main() {
+    launch(false);
+}
+
+fn launch(smoke: bool) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let name = wide("QuestUsbIpDesktop");
@@ -516,6 +520,7 @@ fn main() {
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
+            assert!(!smoke);
             return;
         }
         let window = CreateWindowExW(
@@ -533,6 +538,7 @@ fn main() {
             null(),
         );
         if window.is_null() {
+            assert!(!smoke);
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -557,6 +563,30 @@ fn main() {
             notices: false,
         };
         ui.layout();
+        if smoke {
+            // Hidden window only. Never start discovery, inspect the PC, run
+            // the installer, or communicate with a driver in the smoke test.
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+            for id in PC..=NOTICES {
+                assert!(!ui.control(id).is_null());
+            }
+            assert_eq!(ui.selected(MODE), 0);
+            assert_eq!(SendMessageW(ui.control(MODE), CB_GETCOUNT, 0, 0), 3);
+            assert_eq!(IsWindowEnabled(ui.control(CONNECT)), 0);
+            ui.tx.send(Event::Driver(Driver::Absent)).unwrap();
+            ui.tick();
+            assert_ne!(IsWindowEnabled(ui.control(INSTALL)), 0);
+            ui.tx.send(Event::Driver(Driver::Ready)).unwrap();
+            ui.tick();
+            assert_eq!(IsWindowEnabled(ui.control(INSTALL)), 0);
+            assert_ne!(IsWindowEnabled(ui.control(CONNECT)), 0);
+            ui.command(LICENSE);
+            assert!(GetWindowTextLengthW(ui.control(NOTICES)) > 10000);
+            DestroyWindow(window);
+            DeleteObject(ui.font);
+            DeleteObject(ui.heading);
+            return;
+        }
         ui.command(PROBE);
         APP.with(|cell| *cell.borrow_mut() = Some(ui));
         let shutdown = stop.clone();
@@ -584,6 +614,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hidden_controls() {
+        launch(true);
+    }
     #[test]
     fn explicit_connection_only() {
         assert!(!Phase::Idle.can_connect(Driver::Invalid));

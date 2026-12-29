@@ -77,7 +77,10 @@ fn discover(
     active: &AtomicBool,
 ) -> mdns_sd::Result<()> {
     let daemon = ServiceDaemon::new()?;
-    let token = std::process::id();
+    let token = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
     let mut registrations = Vec::new();
     let result = (|| {
         daemon.disable_interface(IfKind::All)?;
@@ -104,11 +107,14 @@ fn discover(
             registrations.push(service.get_fullname().to_owned());
             daemon.register(service)?;
         }
-        let start = Instant::now();
-        while !stop.load(Ordering::Acquire)
-            && busy == active.load(Ordering::Acquire)
-            && start.elapsed() < Duration::from_secs(30)
-        {
+        let mut checked = Instant::now();
+        while !stop.load(Ordering::Acquire) && busy == active.load(Ordering::Acquire) {
+            if checked.elapsed() >= Duration::from_secs(30) {
+                if driver::private_ips() != ips {
+                    break;
+                }
+                checked = Instant::now();
+            }
             match events.recv_timeout(Duration::from_millis(250)) {
                 Ok(ServiceEvent::ServiceResolved(s)) => {
                     let txt = |key: &str| s.get_property_val_str(key).unwrap_or("");

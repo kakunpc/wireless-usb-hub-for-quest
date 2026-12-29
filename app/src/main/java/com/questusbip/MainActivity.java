@@ -48,7 +48,7 @@ public class MainActivity extends Activity {
         computers = new Button(this);
         computers.setText("LAN上のPCを選択");
         panel.addView(computers);
-        lan = new Lan(this, pcs -> computers.setText("LAN上のPCを選択  (" + pcs + ")"));
+        lan = Lan.get(this);
         computers.setOnClickListener(v -> {
             String[] choices = lan.computers();
             if (choices.length == 0) {
@@ -117,8 +117,12 @@ public class MainActivity extends Activity {
         if (code == 1) launch();
     }
 
-    @Override protected void onStart() { super.onStart(); lan.start(); }
-    @Override protected void onStop() { lan.stop(); super.onStop(); }
+    @Override protected void onStart() {
+        super.onStart();
+        lan.listen(pcs -> computers.setText("LAN上のPCを選択  (" + pcs + ")"));
+        lan.start();
+    }
+    @Override protected void onStop() { lan.listen(n -> {}); lan.stop(); super.onStop(); }
     @Override protected void onResume() { super.onResume(); refresh.run(); }
     @Override protected void onPause() { status.removeCallbacks(refresh); super.onPause(); }
 }
