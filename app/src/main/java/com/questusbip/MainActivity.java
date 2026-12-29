@@ -1,92 +1,89 @@
 package com.questusbip;
 
-import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
-import android.content.pm.PackageManager;
-import android.graphics.Typeface;
-import android.net.wifi.WifiManager;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.widget.Button;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.TextView;
+import android.widget.*;
 
-/** Status screen: starts the service, requests camera/mic permission, shows server state. */
 public class MainActivity extends Activity {
-    private static final String USB_CAMERA = "horizonos.permission.USB_CAMERA";
-    private TextView statusView;
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final String[] permissions = {"android.permission.CAMERA", "horizonos.permission.USB_CAMERA"};
+    private EditText address;
+    private TextView status;
+    private Button start;
+    private String pending;
 
     private final Runnable refresh = new Runnable() {
-        @Override
         public void run() {
-            statusView.setText("IP de las gafas: " + wifiIp() + "\n\n" + Native.status()
-                    + "\nÚltimo evento: " + UsbIpService.lastEvent);
-            handler.postDelayed(this, 1000);
+            boolean busy = UsbIpService.running || pending != null;
+            address.setEnabled(!busy);
+            start.setEnabled(!busy);
+            status.setText(UsbIpService.status);
+            status.postDelayed(this, 500);
         }
     };
 
-    @Override
-    protected void onCreate(Bundle state) {
+    @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        int pad = 32;
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
-
-        Button retry = new Button(this);
-        retry.setText("Volver a pedir permisos USB");
-        retry.setOnClickListener(v -> startService(new Intent(this, UsbIpService.class).setAction(UsbIpService.ACTION_RESCAN)));
-        root.addView(retry);
-
-        statusView = new TextView(this);
-        statusView.setTypeface(Typeface.MONOSPACE);
-        statusView.setTextSize(14);
         ScrollView scroll = new ScrollView(this);
-        scroll.addView(statusView);
-        root.addView(scroll);
-        setContentView(root);
-
-        // UVC cameras (face tracker) and USB audio are only granted to apps holding these.
-        String[] needed = {Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, USB_CAMERA};
-        for (String p : needed) {
-            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(needed, 1);
-                break;
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(40, 28, 40, 28);
+        scroll.addView(panel);
+        setContentView(scroll);
+        TextView title = new TextView(this);
+        title.setTextSize(21);
+        title.setText("VIVE Facial Tracker  ·  0bb4:0321\n許可するPCのIPv4（信頼できるLAN専用・暗号化なし）");
+        panel.addView(title);
+        address = new EditText(this);
+        address.setSingleLine();
+        address.setHint("192.168.1.10");
+        address.setText(getPreferences(0).getString("pc", ""));
+        panel.addView(address);
+        start = new Button(this);
+        start.setText("設定を保存して共有開始");
+        panel.addView(start);
+        start.setOnClickListener(v -> {
+            if (UsbIpService.running || pending != null) return;
+            String pc = address.getText().toString();
+            if (!Policy.valid(pc)) {
+                address.setError("PCのIPv4を入力してください");
+                return;
             }
+            getPreferences(0).edit().putString("pc", pc).apply();
+            pending = pc;
+            if (authorized()) launch();
+            else requestPermissions(permissions, 1);
+        });
+        Button stop = new Button(this);
+        stop.setText("共有停止");
+        panel.addView(stop);
+        stop.setOnClickListener(v -> {
+            pending = null;
+            stopService(new Intent(this, UsbIpService.class));
+        });
+        status = new TextView(this);
+        status.setTextSize(18);
+        panel.addView(status);
+    }
+
+    private boolean authorized() {
+        for (String p : permissions) if (checkSelfPermission(p) != 0) return false;
+        return true;
+    }
+
+    private void launch() {
+        if (pending != null && authorized()) {
+            startForegroundService(new Intent(this, UsbIpService.class).putExtra("pc", pending));
+        } else if (pending != null) {
+            UsbIpService.status = "停止中 · カメラ権限が必要です";
         }
-        startForegroundService(new Intent(this, UsbIpService.class));
+        pending = null;
     }
 
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
-        startService(new Intent(this, UsbIpService.class).setAction(UsbIpService.ACTION_RESCAN));
+    @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+        if (code == 1) launch();
     }
 
-    @Override
-    protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        startService(new Intent(this, UsbIpService.class).setAction(UsbIpService.ACTION_RESCAN));
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        handler.post(refresh);
-    }
-
-    @Override
-    protected void onPause() {
-        handler.removeCallbacks(refresh);
-        super.onPause();
-    }
-
-    private String wifiIp() {
-        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-        int ip = wm.getConnectionInfo().getIpAddress();
-        return String.format("%d.%d.%d.%d", ip & 0xff, ip >> 8 & 0xff, ip >> 16 & 0xff, ip >> 24 & 0xff);
-    }
+    @Override protected void onResume() { super.onResume(); refresh.run(); }
+    @Override protected void onPause() { status.removeCallbacks(refresh); super.onPause(); }
 }
