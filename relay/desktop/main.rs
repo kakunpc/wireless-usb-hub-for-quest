@@ -454,8 +454,11 @@ impl Ui {
                         STATUS,
                         "登録中。Quest側の登録待機と照合値を確認してください",
                     );
+                    self.cancel = Arc::default();
+                    let stop = self.cancel.clone();
                     std::thread::spawn(move || {
-                        let result = secure::pair((ip, 3242).into(), pin, &tx);
+                        let result = session::trusted_route(ip)
+                            .and_then(|()| secure::pair((ip, 3242).into(), pin, &tx, &stop));
                         let _ = tx.send(Event::Paired(result));
                     });
                     return self.buttons();
@@ -803,3 +806,6 @@ mod tests {
         assert_eq!(pending.next(STATUS).next(DISCONNECT).next(0), Phase::Idle);
     }
 }
+
+#[cfg(test)]
+mod tls_tests;

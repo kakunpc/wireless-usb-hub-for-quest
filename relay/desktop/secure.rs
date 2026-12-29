@@ -26,7 +26,7 @@ use tokio::{
 use tokio_rustls::{client::TlsStream, TlsConnector};
 // Explicit ring backend for TLS 1.3 / P-256 interop with Android Keystore.
 #[allow(deprecated)] // rustls 0.23 flags providers without post-quantum key exchange.
-fn provider() -> rustls::crypto::CryptoProvider {
+pub(super) fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
@@ -91,7 +91,7 @@ pub fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-async fn open(
+pub(super) async fn open(
     addr: SocketAddr,
     me: &Identity,
     trust: Trust,
@@ -134,7 +134,16 @@ pub fn pair(
     addr: SocketAddr,
     expected: Option<String>,
     tx: &Sender<Event>,
+    stop: &AtomicBool,
 ) -> Result<(), &'static str> {
+    let check = || {
+        if stop.load(Ordering::Acquire) {
+            Err("登録を中止しました")
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     let me = Identity::load().map_err(|_| "PCの保護鍵を読み込めません")?;
     let rt = runtime().map_err(|_| "TLS初期化失敗")?;
     let (mut tls, id) = rt
@@ -149,13 +158,15 @@ pub fn pair(
     let (approve, answer) = mpsc::channel();
     let label = identity::label(&me.id);
     let code = format!("PC  {}\nQuest  {}", &me.id[..16], &id[..16]);
+    check()?;
     tx.send(Event::Compare(code, approve)).map_err(|_| "終了")?;
     if answer.recv_timeout(Duration::from_secs(70)) != Ok(true) {
         return Err("登録をキャンセルしました");
     }
+    check()?;
     let name = rt
         .block_on(async {
-            timeout(Duration::from_secs(75), async {
+            let exchange = timeout(Duration::from_secs(75), async {
                 tls.write_u8(1).await?;
                 tls.write_u8(label.len() as u8).await?;
                 tls.write_all(label.as_bytes()).await?;
@@ -170,16 +181,24 @@ pub fn pair(
                 let mut buf = vec![0; len];
                 tls.read_exact(&mut buf).await?;
                 String::from_utf8(buf).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
-            })
-            .await
+            });
+            tokio::select! {
+                result = exchange => result,
+                _ = async {
+                    while !stop.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                } => Ok(Err(io::ErrorKind::Interrupted.into())),
+            }
         })
         .map_err(|_| "照合時間切れ")?
         .map_err(|_| "Questで拒否または切断されました")?;
+    check()?;
     identity::remember(&id, &name)
         .map_err(|_| "保存失敗。双方で登録を削除してから再登録してください")
 }
 
-async fn stream(
+pub(super) async fn stream(
     local: TcpStream,
     tls: TlsStream<TcpStream>,
     method: u8,

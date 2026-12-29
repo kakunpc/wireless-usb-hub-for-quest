@@ -222,6 +222,20 @@ pub enum Event {
     End(Result<()>),
 }
 
+pub fn trusted_route(ip: Ipv4Addr) -> Result<()> {
+    let mut index = 0;
+    if ip.is_private()
+        && unsafe { GetBestInterface(u32::from_ne_bytes(ip.octets()), &mut index) } == 0
+        && crate::driver::interfaces()?
+            .iter()
+            .any(|nic| nic.index == index)
+    {
+        Ok(())
+    } else {
+        Err("Questへの経路がPrivateまたはドメイン認証済みNICか確認してください")
+    }
+}
+
 pub fn run(
     ip: Ipv4Addr,
     method: u8,
@@ -231,6 +245,9 @@ pub fn run(
 ) -> Result<()> {
     if method > 2 || !ip.is_private() {
         return Err(IO_ERROR);
+    }
+    if pin.is_some() {
+        trusted_route(ip)?;
     }
     let addr = SocketAddr::from((
         ip,

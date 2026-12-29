@@ -78,13 +78,17 @@ pub struct Identity {
 }
 impl Identity {
     pub fn generate() -> io::Result<Self> {
-        let pair = rcgen::generate_simple_self_signed(vec!["quest-usb.local".into()])
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .map_err(io::Error::other)?;
-        let cert = pair.cert.der().to_vec();
+        let cert = rcgen::CertificateParams::new(vec!["quest-usb.local".into()])
+            .and_then(|params| params.self_signed(&key))
+            .map_err(io::Error::other)?
+            .der()
+            .to_vec();
         Ok(Self {
             id: fingerprint(&cert),
             cert,
-            key: Zeroizing::new(pair.signing_key.serialize_der()),
+            key: Zeroizing::new(key.serialize_der()),
         })
     }
     pub fn load() -> io::Result<Self> {
@@ -117,6 +121,13 @@ impl Identity {
     }
 }
 fn root() -> io::Result<PathBuf> {
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!(
+        "qusb-tests-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    #[cfg(not(test))]
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?)
         .join("QuestUsbIp");
     fs::create_dir_all(&dir)?;
@@ -182,6 +193,26 @@ pub fn forget(id: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registry_lifecycle() {
+        let dir = root().unwrap();
+        let id = Identity::load().unwrap().id;
+        assert_eq!(id, Identity::load().unwrap().id);
+        let a = Identity::generate().unwrap().id;
+        let b = Identity::generate().unwrap().id;
+        remember(&a, "Quest").unwrap();
+        remember(&b, "Quest").unwrap();
+        assert_eq!(saved().len(), 2);
+        assert!(remember(&a, "Other").is_err());
+        forget(&a).unwrap();
+        assert_eq!(saved(), vec![(b.clone(), "Quest".to_string())]);
+        remember(&a, "Quest").unwrap();
+        forget(&a).unwrap();
+        forget(&b).unwrap();
+        assert!(saved().is_empty());
+        fs::remove_file(dir.join("identity.dpapi")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn protected_identity() {
         let key = Identity::generate().unwrap();

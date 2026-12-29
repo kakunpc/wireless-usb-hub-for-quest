@@ -19,7 +19,8 @@ import javax.net.ssl.*;
 
 final class Pairing implements Closeable {
     private static final String ALIAS = "qusb-tls-v2";
-    private static final ScheduledExecutorService deadlines = Executors.newSingleThreadScheduledExecutor();
+    private static final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1);
+    static { deadlines.setRemoveOnCancelPolicy(true); }
     private static KeyStore.PrivateKeyEntry entry;
     private final SharedPreferences pins;
     private final String expected, address;

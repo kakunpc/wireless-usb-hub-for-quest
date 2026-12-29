@@ -8,7 +8,6 @@ import android.net.wifi.WifiManager;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
-import java.util.function.IntConsumer;
 
 /** All state, including late callbacks from the platform, is serialized on main. */
 final class Lan {
@@ -26,18 +25,12 @@ final class Lan {
     private final ConnectivityManager networks;
     private final Context app;
     private String local;
-    private IntConsumer count = n -> {};
     private static Lan instance;
     private int owners;
 
     static Lan get(Context context) {
         if (instance == null) instance = new Lan(context.getApplicationContext());
         return instance;
-    }
-
-    void listen(IntConsumer change) {
-        count = change;
-        count.accept(computers().length);
     }
 
     private final Map<String, NsdServiceInfo> pending = new LinkedHashMap<>();
@@ -101,6 +94,8 @@ final class Lan {
         generation++;
         if (udp!=null) udp.close();
         udp=null;
+        peers.keySet().removeIf(k -> k.startsWith("udp:"));
+        names.keySet().retainAll(peers.values());
     }
 
     // Explicit 60-second opt-in. Never scan addresses. Accept only directly
@@ -128,7 +123,7 @@ final class Lan {
                     if (!Policy.privateIp(src.getHostAddress())) continue;
                     boolean onLink=false;
                     for (LinkAddress a:properties.getLinkAddresses())
-                        if (a.getAddress() instanceof Inet4Address && a.getPrefixLength()>=16 &&
+                        if (a.getAddress() instanceof Inet4Address && a.getPrefixLength()>=16 && a.getPrefixLength()<=30 &&
                                 new IpPrefix(a.getAddress(),a.getPrefixLength()).contains(src)) onLink=true;
                     if (!onLink) continue;
                     String[] f=new String(data,0,pkt.getLength(),StandardCharsets.US_ASCII).split("[|]",-1);
@@ -246,6 +241,7 @@ final class Lan {
     };
 
     private void withdraw() {
+        advertising="待機中";
         Announcement old = announcement;
         announcement = null;
         signature = "";
@@ -270,7 +266,6 @@ final class Lan {
         peers.keySet().removeIf(k -> !k.startsWith("udp:"));
         names.keySet().retainAll(peers.values());
         resolving = null;
-        count.accept(0);
     }
 
     private final class Search implements NsdManager.DiscoveryListener {
@@ -297,7 +292,7 @@ final class Lan {
                 pending.remove(name);
                 seen.remove(name);
                 peers.remove(name);
-                count.accept(computers().length);
+                names.keySet().retainAll(peers.values());
             });
         }
     }
@@ -334,7 +329,7 @@ final class Lan {
                         if(!ips.isEmpty() && Policy.id(id) && Policy.label(label)) {
                             peers.put(name,id); names.put(id,label); error="";
                         } else { peers.remove(name); error="旧版またはIPv4・広告形式が不一致"; }
-                        count.accept(computers().length);
+                        names.keySet().retainAll(peers.values());
                     }
                     resolveNext();
                 });
