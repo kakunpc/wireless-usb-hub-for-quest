@@ -1,211 +1,135 @@
 package com.questusbip;
 
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
-import android.app.Service;
-import android.content.BroadcastReceiver;
-import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
-import android.hardware.usb.UsbDevice;
-import android.hardware.usb.UsbDeviceConnection;
-import android.hardware.usb.UsbManager;
+import android.app.*;
+import android.content.*;
+import android.hardware.usb.*;
 import android.net.wifi.WifiManager;
-import android.os.Build;
-import android.os.Handler;
-import android.os.IBinder;
-import android.os.Looper;
-import android.os.PowerManager;
-import android.os.SystemClock;
-import android.util.Log;
+import android.os.*;
+import java.util.concurrent.*;
 
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Map;
-import java.util.Set;
-
-/**
- * Keeps the USB/IP server alive in the background, asks for USB permission for
- * every attached device and hands granted devices to the native server.
- */
 public class UsbIpService extends Service {
-    static final String TAG = "QuestUsbIp";
-    static final String ACTION_PERMISSION = "com.questusbip.USB_PERMISSION";
-    static final String ACTION_RESCAN = "com.questusbip.RESCAN";
-    static final int PORT = 3240;
-    /** With no USB device plugged in, shut down after this long (saves the headset battery). */
-    static final long IDLE_AFTER_START_MS = 60_000;
-    static final long IDLE_AFTER_DETACH_MS = 15_000;
-
-    /** Last Java-side event, shown in the activity. */
-    static volatile String lastEvent = "";
-
+    static volatile String status = "停止中";
+    static volatile boolean running;
+    // Serialize native ownership across service recreation. Never join USB threads on the UI thread.
+    private static final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
     private UsbManager usb;
-    private Handler handler;
-    private final Map<String, UsbDeviceConnection> connections = new HashMap<>();
-    private final Map<String, Integer> slots = new HashMap<>();
-    private final Set<String> asked = new HashSet<>();
-    private PowerManager.WakeLock wakeLock;
-    private WifiManager.WifiLock wifiLock;
-    /** When the device list was last seen non-empty (or the service started). */
-    private long lastDeviceSeen;
-    private long idleTimeout = IDLE_AFTER_START_MS;
+    private String pc, path;
+    private PowerManager.WakeLock cpu;
+    private WifiManager.WifiLock wifi;
+    private PendingIntent request;
+    private boolean registered;
+    private volatile boolean closed;
 
-    private final BroadcastReceiver receiver = new BroadcastReceiver() {
-        @Override
+    private final BroadcastReceiver result = new BroadcastReceiver() {
         public void onReceive(Context context, Intent intent) {
-            UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
-            String action = intent.getAction();
-            if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
-                if (dev != null) {
-                    asked.remove(dev.getDeviceName());
-                    unshare(dev.getDeviceName());
-                }
-                idleTimeout = IDLE_AFTER_DETACH_MS;
-                scan();
-            } else if (ACTION_PERMISSION.equals(action)) {
-                boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
-                event("Permiso USB " + (granted ? "concedido" : "DENEGADO") + (dev != null ? " para " + describe(dev) : ""));
-                if (granted && dev != null) share(dev);
-            } else {
-                scan();
-            }
+            if (closed || request == null) return;
+            request.cancel();
+            request = null;
+            open();
         }
     };
 
-    private final Runnable scanLoop = new Runnable() {
-        @Override
-        public void run() {
-            scan();
-            if (SystemClock.elapsedRealtime() - lastDeviceSeen > idleTimeout) {
-                event("Sin dispositivos USB: cerrando para ahorrar batería");
-                stopSelf();
-                return;
-            }
-            handler.postDelayed(this, 3000);
-        }
-    };
-
-    @Override
-    public void onCreate() {
-        super.onCreate();
-        usb = (UsbManager) getSystemService(USB_SERVICE);
-        handler = new Handler(Looper.getMainLooper());
-        lastDeviceSeen = SystemClock.elapsedRealtime();
-        startForeground(1, buildNotification());
-
-        int r = Native.startServer(PORT);
-        if (r != 0) event("No se pudo abrir el puerto " + PORT + " (error " + r + ")");
-
-        IntentFilter f = new IntentFilter();
-        f.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
-        f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
-        f.addAction(ACTION_PERMISSION);
-        registerReceiver(receiver, f);
-
-        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "questusbip:server");
-        wakeLock.acquire();
-        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "questusbip:wifi");
-        wifiLock.acquire();
-
-        handler.post(scanLoop);
+    private static boolean tracker(UsbDevice device) {
+        return device != null && Policy.tracker(device.getVendorId(), device.getProductId());
     }
 
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_RESCAN.equals(intent.getAction())) {
-            asked.clear();
-            scan();
-        }
-        return START_STICKY;
-    }
-
-    private void scan() {
-        if (!usb.getDeviceList().isEmpty()) lastDeviceSeen = SystemClock.elapsedRealtime();
-        for (UsbDevice dev : usb.getDeviceList().values()) {
-            String name = dev.getDeviceName();
-            if (slots.containsKey(name)) continue;
-            if (usb.hasPermission(dev)) {
-                share(dev);
-            } else if (asked.add(name)) {
-                event("Pidiendo permiso para " + describe(dev));
-                Intent i = new Intent(ACTION_PERMISSION).setPackage(getPackageName());
-                int piFlags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
-                usb.requestPermission(dev, PendingIntent.getBroadcast(this, 0, i, piFlags));
-            }
-        }
-    }
-
-    private void share(UsbDevice dev) {
-        String name = dev.getDeviceName();
-        if (slots.containsKey(name)) return;
-        UsbDeviceConnection conn = usb.openDevice(dev);
-        if (conn == null) {
-            event("No se pudo abrir " + describe(dev));
-            return;
-        }
-        int slot = Native.addDevice(conn.getFileDescriptor(), conn.getRawDescriptors(), name);
-        if (slot < 0) {
-            conn.close();
-            event("Demasiados dispositivos");
-            return;
-        }
-        connections.put(name, conn);
-        slots.put(name, slot);
-        event("Compartiendo " + describe(dev));
-    }
-
-    private void unshare(String name) {
-        Integer slot = slots.remove(name);
-        if (slot != null) Native.removeDevice(slot);
-        UsbDeviceConnection conn = connections.remove(name);
-        if (conn != null) conn.close();
-    }
-
-    private static String describe(UsbDevice dev) {
-        String product = dev.getProductName();
-        return String.format("%04x:%04x%s", dev.getVendorId(), dev.getProductId(),
-                product != null ? " (" + product + ")" : "");
-    }
-
-    private static void event(String msg) {
-        Log.i(TAG, msg);
-        lastEvent = msg;
-    }
-
-    private Notification buildNotification() {
+    @Override public int onStartCommand(Intent intent, int flags, int id) {
+        if (pc != null) return START_NOT_STICKY;
+        pc = intent == null ? null : intent.getStringExtra("pc");
         NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel("usbip", "Servidor USB/IP", NotificationManager.IMPORTANCE_LOW));
-        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
-                PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this, "usbip")
+        nm.createNotificationChannel(new NotificationChannel("usbip", "USB/IP", NotificationManager.IMPORTANCE_LOW));
+        startForeground(1, new Notification.Builder(this, "usbip")
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
-                .setContentTitle("Quest USB/IP")
-                .setContentText("Compartiendo dispositivos USB en el puerto " + PORT)
-                .setContentIntent(open)
-                .setOngoing(true)
-                .build();
+                .setContentTitle("VIVE Facial Tracker · " + pc)
+                .setContentText("タップして共有を停止する画面を開く")
+                .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
+                        PendingIntent.FLAG_IMMUTABLE)).build());
+        running = true;
+        if (!Policy.valid(pc)) return finish("IPv4設定エラー");
+        usb = getSystemService(UsbManager.class);
+        try {
+            for (UsbDevice d : usb.getDeviceList().values()) {
+                if (!tracker(d)) continue;
+                path = d.getDeviceName();
+                if (usb.hasPermission(d)) open();
+                else {
+                    status = "USB許可待ち";
+                    String action = getPackageName() + ".USB_PERMISSION";
+                    IntentFilter filter = new IntentFilter(action);
+                    if (Build.VERSION.SDK_INT >= 33) registerReceiver(result, filter, RECEIVER_NOT_EXPORTED);
+                    else registerReceiver(result, filter);
+                    registered = true;
+                    request = PendingIntent.getBroadcast(this, 0, new Intent(action).setPackage(getPackageName()),
+                            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_CANCEL_CURRENT);
+                    usb.requestPermission(d, request);
+                    main.postDelayed(() -> { if (request != null) finish("USB許可タイムアウト"); }, 60000);
+                }
+                return START_NOT_STICKY;
+            }
+        } catch (SecurityException e) { return finish("USB権限エラー"); }
+        return finish("トラッカー未接続");
     }
 
-    @Override
-    public void onDestroy() {
-        handler.removeCallbacks(scanLoop);
-        unregisterReceiver(receiver);
-        for (String name : new HashSet<>(slots.keySet())) unshare(name);
-        if (wakeLock.isHeld()) wakeLock.release();
-        if (wifiLock.isHeld()) wifiLock.release();
+    private void open() {
+        status = "接続準備中";
+        worker.execute(() -> {
+            if (closed) return;
+            boolean ok = false;
+            try {
+                UsbDevice d = usb.getDeviceList().get(path);
+                if (tracker(d) && usb.hasPermission(d)) {
+                    UsbDeviceConnection connection = usb.openDevice(d);
+                    if (connection != null) {
+                        try {
+                            ok = Native.start(connection.getFileDescriptor(), connection.getRawDescriptors(), path, pc);
+                        } finally { connection.close(); } // native owns a duplicate
+                    }
+                }
+            } catch (RuntimeException ignored) { }
+            boolean started = ok;
+            main.post(() -> {
+                if (closed) return;
+                if (!started) { finish("USB許可・接続またはポート3240を確認してください"); return; }
+                try {
+                    cpu = getSystemService(PowerManager.class).newWakeLock(
+                            PowerManager.PARTIAL_WAKE_LOCK, "questusbip:server");
+                    cpu.acquire();
+                    wifi = getApplicationContext().getSystemService(WifiManager.class)
+                            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "questusbip:wifi");
+                    wifi.acquire();
+                    monitor();
+                } catch (SecurityException e) { finish("ロック取得失敗"); }
+            });
+        });
+    }
+
+    private void monitor() {
+        if (closed) return;
+        int state = Native.state();
+        if (state == 0 || !tracker(usb.getDeviceList().get(path))) { finish("切断"); return; }
+        status = (state == 2 ? "PC接続中" : "接続待ち") + " · " + pc + "\nVIVE Facial Tracker " + path;
+        main.postDelayed(this::monitor, 500);
+    }
+
+    private int finish(String reason) {
+        status = "停止中 · " + reason;
+        stopSelf();
+        return START_NOT_STICKY;
+    }
+
+    @Override public void onDestroy() {
+        closed = true;
+        main.removeCallbacksAndMessages(null);
+        if (registered) unregisterReceiver(result);
+        if (request != null) request.cancel();
+        worker.execute(Native::stop);
+        if (cpu != null && cpu.isHeld()) cpu.release();
+        if (wifi != null && wifi.isHeld()) wifi.release();
+        if (!status.startsWith("停止中")) status = "停止中";
+        running = false;
         super.onDestroy();
-        // Also tear down the native server threads and any open status panel; the next
-        // USB attach starts everything again from scratch.
-        android.os.Process.killProcess(android.os.Process.myPid());
     }
 
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    @Override public IBinder onBind(Intent intent) { return null; }
 }
