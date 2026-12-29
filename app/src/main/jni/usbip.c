@@ -716,6 +716,7 @@ static pthread_mutex_t sockets = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t worker;
 static atomic_int state;
 static int started;
+static int paired;
 
 static int parse_pc(const char *ip, struct in_addr *out)
 {
@@ -827,7 +828,8 @@ static void stop_server(void)
     if (listener >= 0) shutdown(listener, SHUT_RDWR);
     if (client >= 0) shutdown(client, SHUT_RDWR);
     pthread_mutex_unlock(&sockets);
-    pthread_join(worker, NULL);
+    if (!paired) pthread_join(worker, NULL);
+    paired = 0;
     if (device.fd >= 0) close(device.fd);
     free(device.desc);
     started = 0;
@@ -863,7 +865,7 @@ static int start_server(usbdev *d, const char *pc, uint16_t port, const char *lo
 
 #ifdef __ANDROID__
 JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
-        JNIEnv *env, jclass cls, jint fd, jbyteArray desc, jstring name, jstring pc, jint method, jstring local)
+        JNIEnv *env, jclass cls, jint fd, jbyteArray desc, jstring name, jstring pc, jint method, jstring local, jboolean authenticated)
 {
     if (!local || method < 0 || method > 2) return JNI_FALSE;
     if (!desc || !name || !pc || fd < 0 || started) return JNI_FALSE;
@@ -884,6 +886,19 @@ JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
     int speed = ioctl(fd, USBDEVFS_GET_SPEED, 0);
     d.speed = speed > 0 ? speed : 3;
     parse_desc(&d);
+    if (authenticated) {
+        // No native TCP listener. Only a private socketpair from the TLS
+        // worker can enter session(), serialized with start and stop.
+        if (d.vid != 0xbb4 || d.pid != 0x321 || !d.numif || (d.fd = dup(fd)) < 0) {
+            free(d.desc);
+            return JNI_FALSE;
+        }
+        device = d;
+        tunnel_method = method;
+        paired = started = 1;
+        state = 1;
+        return JNI_TRUE;
+    }
     const char *ip = (*env)->GetStringUTFChars(env, pc, NULL);
     if (!ip) { free(d.desc); return JNI_FALSE; }
     d.fd = dup(fd);
@@ -902,6 +917,11 @@ JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
 JNIEXPORT void JNICALL Java_com_questusbip_Native_stop(JNIEnv *env, jclass cls)
 {
     stop_server();
+}
+
+JNIEXPORT void JNICALL Java_com_questusbip_Native_exchange(JNIEnv *env, jclass cls, jint fd)
+{
+    if (paired && state == 1 && fd >= 0 && session(fd, &device)) state = 0;
 }
 
 JNIEXPORT jint JNICALL Java_com_questusbip_Native_state(JNIEnv *env, jclass cls)

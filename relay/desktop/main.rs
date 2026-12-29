@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 mod discovery;
 mod driver;
+mod identity;
+mod secure;
 mod session;
 
 use discovery::{Peer, Shared};
@@ -35,6 +37,13 @@ const STATUS: i32 = 19;
 const METER: i32 = 20;
 const LICENSE: i32 = 21;
 const NOTICES: i32 = 22;
+const SCAN: i32 = 23;
+const UDP: i32 = 24;
+const PAIR: i32 = 25;
+const FORGET: i32 = 26;
+const PCNAME: i32 = 27;
+const SAVE: i32 = 28;
+const LEGACY: i32 = 29;
 const MODES: [&str; 3] = [
     "非圧縮  /  USB/IP",
     "LZ4  /  低遅延",
@@ -159,61 +168,47 @@ impl Ui {
                 1,
             );
         };
+        add(1, "STATIC", "Quest USB/IP", [22, 10, 195, 40], 0);
         add(
-            1,
-            "STATIC",
-            "Quest  /  VIVE Facial Tracker",
-            [24, 18, 550, 42],
-            0,
+            PCNAME,
+            "EDIT",
+            "",
+            [220, 14, 253, 31],
+            ES_AUTOHSCROLL as u32,
         );
+        add(SAVE, "BUTTON", "PC名を保存", [480, 12, 126, 36], 0);
         add(
             PC,
             "STATIC",
-            "このPCのLANアドレスを確認中…",
-            [26, 65, 566, 48],
+            "NICと鍵を確認しています…",
+            [24, 56, 585, 71],
             0,
         );
-        add(2, "STATIC", "USB/IP ドライバー", [26, 118, 190, 25], 0);
-        add(DRIVER, "STATIC", "", [26, 147, 365, 55], 0);
-        add(PROBE, "BUTTON", "再確認", [397, 137, 75, 38], 0);
-        add(
-            INSTALL,
-            "BUTTON",
-            "初回セットアップ",
-            [480, 137, 124, 38],
-            0,
-        );
+        add(SCAN, "BUTTON", "再探索", [24, 131, 128, 34], 0);
+        add(UDP, "BUTTON", "UDP探索 60秒", [160, 131, 158, 34], 0);
         add(
             3,
             "STATIC",
-            "LAN 上の Quest    ·    選択しても自動接続しません",
-            [26, 209, 560, 28],
+            "検出ゼロ時は両画面でUDP探索",
+            [331, 136, 283, 27],
             0,
         );
         add(
             DEVICES,
             "COMBOBOX",
             "",
-            [25, 240, 578, 240],
+            [24, 177, 582, 260],
             CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
         );
-        self.combo(DEVICES, "手動入力 / 検索中");
+        self.combo(DEVICES, "Quest を選択 / 手動登録");
         self.select(DEVICES, 0);
-        add(4, "STATIC", "Quest の IPv4", [26, 286, 255, 26], 0);
-        add(
-            5,
-            "STATIC",
-            "Quest と同じ転送方式を選択",
-            [304, 286, 300, 26],
-            0,
-        );
-        add(IP, "EDIT", "", [25, 317, 260, 32], ES_AUTOHSCROLL as u32);
-        SendMessageW(self.control(IP), 0x00c5, 15, 0); // EM_SETLIMITTEXT
+        add(PAIR, "BUTTON", "初回登録", [24, 219, 190, 37], 0);
+        add(FORGET, "BUTTON", "登録を削除", [222, 219, 145, 37], 0);
         add(
             MODE,
             "COMBOBOX",
             "",
-            [303, 317, 300, 144],
+            [376, 222, 230, 144],
             CBS_DROPDOWNLIST as u32,
         );
         for mode in MODES {
@@ -224,31 +219,51 @@ impl Ui {
             CONNECT,
             "BUTTON",
             "接続",
-            [25, 373, 278, 46],
+            [24, 271, 280, 46],
             BS_DEFPUSHBUTTON as u32,
         );
-        add(DISCONNECT, "BUTTON", "切断", [318, 373, 285, 46], 0);
+        add(DISCONNECT, "BUTTON", "切断", [315, 271, 291, 46], 0);
         add(
             STATUS,
             "STATIC",
-            "未接続  ·  QuestでこのPCのIPv4を確認して共有を開始してください",
-            [26, 440, 575, 49],
+            "QuestでこのPCを選択し、初回ペアリング待機を開始してください",
+            [24, 327, 580, 50],
             0,
         );
-        add(METER, "STATIC", "", [26, 492, 574, 28], 0);
+        add(METER, "STATIC", "", [24, 377, 580, 27], 0);
+        add(2, "STATIC", "usbip-win2", [24, 415, 174, 27], 0);
+        add(DRIVER, "STATIC", "", [24, 444, 360, 52], 0);
+        add(PROBE, "BUTTON", "再確認", [392, 431, 77, 36], 0);
         add(
-            6,
-            "STATIC",
-            "旧型 0bb4:0321 専用    /    信頼できるLANで使用",
-            [26, 541, 427, 28],
+            INSTALL,
+            "BUTTON",
+            "初回セットアップ",
+            [475, 431, 132, 36],
             0,
         );
-        add(LICENSE, "BUTTON", "ライセンス", [471, 530, 132, 41], 0);
+        add(4, "STATIC", "緊急用 Quest IPv4", [24, 503, 166, 28], 0);
+        add(IP, "EDIT", "", [190, 500, 178, 31], ES_AUTOHSCROLL as u32);
+        SendMessageW(self.control(IP), 0x00c5, 15, 0);
+        add(
+            LEGACY,
+            "BUTTON",
+            "旧版の平文接続（未認証）",
+            [379, 500, 228, 32],
+            BS_AUTOCHECKBOX as u32,
+        );
+        add(
+            5,
+            "STATIC",
+            "通常は相互TLS 1.3  ·  旧型 0bb4:0321 専用",
+            [24, 554, 440, 30],
+            0,
+        );
+        add(LICENSE, "BUTTON", "ライセンス", [475, 547, 132, 38], 0);
         add(
             NOTICES,
             "EDIT",
             include_str!("../../vendor/NOTICES.txt"),
-            [19, 12, 590, 507],
+            [19, 12, 590, 525],
             WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32,
         );
         ShowWindow(self.control(NOTICES), SW_HIDE);
@@ -256,7 +271,7 @@ impl Ui {
             left: 0,
             top: 0,
             right: px(630),
-            bottom: px(590),
+            bottom: px(602),
         };
         AdjustWindowRectExForDpi(
             &mut bounds,
@@ -279,7 +294,7 @@ impl Ui {
     unsafe fn buttons(&self) {
         let idle = self.phase == Phase::Idle && !self.closing;
         let free = idle && self.driver != Driver::Checking;
-        for id in [DEVICES, IP, MODE] {
+        for id in [DEVICES, IP, MODE, PCNAME, SAVE, PAIR, FORGET, LEGACY] {
             self.set(id, idle);
         }
         self.set(PROBE, free && self.driver != Driver::Restart);
@@ -299,6 +314,16 @@ impl Ui {
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         ) == IDYES
     }
+    unsafe fn field(&self, id: i32) -> String {
+        let mut buf = [0; 128];
+        let n = GetWindowTextW(self.control(id), buf.as_mut_ptr(), 128);
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+    fn reload(&self) {
+        let mut d = self.directory.lock().unwrap();
+        d.pins = identity::saved();
+        d.refresh = true;
+    }
     unsafe fn command(&mut self, id: i32) {
         if self.closing {
             return;
@@ -306,7 +331,7 @@ impl Ui {
         match id {
             LICENSE => {
                 self.notices = !self.notices;
-                for item in (1..=6).chain(PC..=METER) {
+                for item in (1..=5).chain(PC..=METER).chain(SCAN..=LEGACY) {
                     ShowWindow(
                         self.control(item),
                         if self.notices { SW_HIDE } else { SW_SHOW },
@@ -342,30 +367,126 @@ impl Ui {
                     let _ = tx.send(Event::Driver(state));
                 });
             }
-            DEVICES if self.phase == Phase::Idle => {
-                if let Some(p) = self.peers.get(self.selected(DEVICES).wrapping_sub(1)) {
-                    self.text(IP, &p.ip.to_string());
-                    self.select(MODE, p.method as usize);
+            SCAN => {
+                self.directory.lock().unwrap().refresh = true;
+            }
+            UDP => {
+                if self.confirm("信頼できる同一LANで60秒間のみUDP探索します。Quest側でもUDP探索を押してください。"){
+                    self.directory.lock().unwrap().udp=true;
                 }
             }
-            CONNECT if self.phase.can_connect(self.driver) => {
-                let mut buf = [0; 32];
-                let n = GetWindowTextW(self.control(IP), buf.as_mut_ptr(), 32);
-                let Some(ip) = session::address(&String::from_utf16_lossy(&buf[..n as usize]))
-                else {
-                    self.text(STATUS, "QuestのプライベートIPv4を入力してください");
+            SAVE if self.phase == Phase::Idle => {
+                let name = self.field(PCNAME);
+                if identity::rename(&name).is_err() {
+                    self.text(STATUS, "PC名は英数字・ハイフン・下線の1〜24文字です");
+                } else {
+                    self.reload();
+                    self.text(STATUS, "表示名を保存しました。既存の登録鍵は変わりません");
+                }
+            }
+            DEVICES if self.phase == Phase::Idle => {
+                self.text(IP, "");
+                if let Some(p) = self.peers.get(self.selected(DEVICES).wrapping_sub(1)) {
+                    self.select(MODE, p.method as usize);
+                    self.text(
+                        STATUS,
+                        if p.saved {
+                            "登録済み。Questで共有を開始してから接続してください"
+                        } else {
+                            "未登録。両画面の照合値を確認してください"
+                        },
+                    );
+                }
+            }
+            FORGET if self.phase == Phase::Idle => {
+                if let Some(p) = self.peers.get(self.selected(DEVICES).wrapping_sub(1)) {
+                    if p.saved
+                        && self.confirm(&format!(
+                            "{} の登録を削除しますか？再登録時はQuest側でも削除してください",
+                            p.name
+                        ))
+                    {
+                        if identity::forget(&p.id).is_ok() {
+                            self.reload();
+                            self.text(STATUS, "登録を削除しました");
+                        } else {
+                            self.text(STATUS, "登録の削除に失敗しました");
+                        }
+                    }
+                }
+            }
+            PAIR | CONNECT if self.phase == Phase::Idle => {
+                if id == CONNECT && !self.phase.can_connect(self.driver) {
+                    return;
+                }
+                let peer = self.peers.get(self.selected(DEVICES).wrapping_sub(1));
+                let legacy = SendMessageW(self.control(LEGACY), BM_GETCHECK, 0, 0) == 1;
+                let manual = self.field(IP);
+                let ip = if manual.is_empty() {
+                    peer.map(|p| p.ip).filter(|ip| ip.is_private())
+                } else {
+                    session::address(&manual)
+                };
+                let Some(ip) = ip else {
+                    self.text(
+                        STATUS,
+                        "Questを選択してください。検出待ちなら再探索または緊急用IPv4を使用",
+                    );
                     return;
                 };
                 let method = self.selected(MODE);
-                if method>=3 || !self.confirm(&format!("Quest  {ip}\n{}\n\n発見情報は未認証です。信頼できるLANで、表示されたQuestに接続しますか？",MODES[method])){return;}
+                if method >= 3 {
+                    return;
+                }
+                let pin = peer.map(|p| p.id.clone());
+                let saved = peer.is_some_and(|p| p.saved);
+                let tx = self.tx.clone();
+                if id == PAIR {
+                    if legacy || saved {
+                        self.text(
+                            STATUS,
+                            "未登録のQuestを選択し、平文モードを解除してください",
+                        );
+                        return;
+                    }
+                    self.phase = Phase::Connecting;
+                    self.text(
+                        STATUS,
+                        "登録中。Quest側の登録待機と照合値を確認してください",
+                    );
+                    std::thread::spawn(move || {
+                        let result = secure::pair((ip, 3242).into(), pin, &tx);
+                        let _ = tx.send(Event::Paired(result));
+                    });
+                    return self.buttons();
+                }
+                if legacy {
+                    if peer.is_some() || manual.is_empty() {
+                        self.text(
+                            STATUS,
+                            "平文モードは手動入力のみ。登録端末から切り替えられません",
+                        );
+                        return;
+                    }
+                    if !self.confirm(&format!(
+                        "旧版専用。認証も暗号化も行わず {ip} に接続しますか？"
+                    )) {
+                        return;
+                    }
+                } else if !saved {
+                    self.text(
+                        STATUS,
+                        "登録済みのQuestを選択してください。自動では平文に切り替えません",
+                    );
+                    return;
+                }
                 self.cancel = Arc::default();
                 self.phase = self.phase.next(CONNECT);
-                self.text(STATUS, "接続中  ·  ドライバーとトラッカーを確認しています…");
+                self.text(STATUS, "ドライバー・接続先・トラッカーを確認中…");
                 self.text(METER, "");
-                let tx = self.tx.clone();
                 let cancel = self.cancel.clone();
                 std::thread::spawn(move || {
-                    let result = session::run(ip, method as u8, cancel, &tx);
+                    let result = session::run(ip, method as u8, pin, cancel, &tx);
                     let _ = tx.send(Event::End(result));
                 });
             }
@@ -382,6 +503,20 @@ impl Ui {
     unsafe fn tick(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::Compare(code, answer) => {
+                    let approved=!self.closing && self.phase!=Phase::Stopping && self.confirm(&format!("Questの両方の値と一致した場合だけ登録します。\n\n{code}\n\n一致していますか？"));
+                    let _ = answer.send(approved);
+                }
+                Event::Paired(result) => {
+                    self.phase = Phase::Idle;
+                    self.reload();
+                    self.text(
+                        STATUS,
+                        result
+                            .err()
+                            .unwrap_or("登録完了。Questで共有を開始してから接続してください"),
+                    );
+                }
                 Event::Driver(s) => self.driver = s,
                 Event::Connected(port) => {
                     self.phase = self.phase.next(STATUS);
@@ -421,41 +556,76 @@ impl Ui {
         {
             return;
         }
-        let (local, peers) = {
+        let (local, peers, diag) = {
             let dir = self.directory.lock().unwrap();
-            (dir.local.clone(), dir.peers())
+            (dir.local.clone(), dir.peers(), dir.status.clone())
         };
-        let ips = if local.is_empty() {
-            "プライベートLANを検出できません。手動入力も利用できます".into()
-        } else {
-            format!(
-                "このPC  ·  {}",
-                local
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("   /   ")
-            )
-        };
+        let visible = peers.iter().filter(|p| !p.ip.is_unspecified()).count();
+        let interfaces = local
+            .iter()
+            .map(|n| format!("#{} {}", n.index, n.ip))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let ips = format!(
+            "{}  ·  Quest検出 {}件\n{}\n{}",
+            diag,
+            visible,
+            interfaces,
+            if visible == 0 {
+                "Private・UDP 5353・VPN・端末分離を確認。FWは自動変更しません"
+            } else {
+                "候補名は未認証です。登録した鍵を接続時に確認します"
+            }
+        );
         if self.pc != ips {
             self.text(PC, &ips);
             self.pc = ips;
         }
         if peers != self.peers {
             let old = self.peers.get(self.selected(DEVICES).wrapping_sub(1));
-            let index = peers
-                .iter()
-                .position(|p| Some(p) == old)
+            let index = old
+                .and_then(|o| {
+                    peers
+                        .iter()
+                        .position(|p| p.id == o.id && p.ip == o.ip)
+                        .or_else(|| peers.iter().position(|p| p.id == o.id))
+                })
+                .or_else(|| {
+                    if old.is_none()
+                        && self.peers.is_empty()
+                        && peers.iter().filter(|p| p.saved).count() == 1
+                    {
+                        peers.iter().position(|p| p.saved)
+                    } else {
+                        None
+                    }
+                })
                 .map_or(0, |i| i + 1);
             SendMessageW(self.control(DEVICES), CB_RESETCONTENT, 0, 0);
-            self.combo(DEVICES, "手動入力 / LAN 内を検索");
+            self.combo(DEVICES, "Quest を選択 / 手動登録");
             for p in &peers {
                 self.combo(
                     DEVICES,
-                    &format!("{}    {}    {}", p.ip, p.state, MODES[p.method as usize]),
+                    &format!(
+                        "{}  ·  {}  {}  {}  {}",
+                        p.name,
+                        &p.id[..8],
+                        if p.saved { "登録済" } else { "未登録" },
+                        p.state,
+                        if p.ip.is_unspecified() {
+                            String::new()
+                        } else {
+                            p.ip.to_string()
+                        }
+                    ),
                 );
             }
             self.select(DEVICES, index);
+            if let Some(p) = peers.get(index.wrapping_sub(1)) {
+                if p.state == "共有中" {
+                    self.select(MODE, p.method as usize);
+                }
+            }
             self.peers = peers;
         }
     }
@@ -587,6 +757,10 @@ fn launch(smoke: bool) {
             DeleteObject(ui.heading);
             return;
         }
+        if let Ok(me) = identity::Identity::load() {
+            ui.text(PCNAME, &identity::label(&me.id));
+        }
+        ui.reload();
         ui.command(PROBE);
         APP.with(|cell| *cell.borrow_mut() = Some(ui));
         let shutdown = stop.clone();

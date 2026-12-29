@@ -97,26 +97,46 @@ fn powershell(script: &str) -> io::Result<Command> {
     Ok(cmd)
 }
 
-pub fn private_ips() -> Vec<std::net::Ipv4Addr> {
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Nic {
+    pub index: u32,
+    pub ip: std::net::Ipv4Addr,
+    pub prefix: u8,
+}
+pub fn parse_nics(text: &str) -> Vec<Nic> {
+    text.lines()
+        .filter_map(|line| {
+            let mut f = line.trim().split('|');
+            let index = f.next()?.parse().ok()?;
+            let ip = f.next()?.parse::<std::net::Ipv4Addr>().ok()?;
+            let prefix = f.next()?.parse().ok()?;
+            if !ip.is_private() || !(1..=32).contains(&prefix) || index == 0 {
+                return None;
+            }
+            Some(Nic { index, ip, prefix })
+        })
+        .take(16)
+        .collect()
+}
+
+pub fn interfaces() -> Result<Vec<Nic>, &'static str> {
     let script = r#"$ErrorActionPreference='Stop'
     foreach ($nic in Get-NetConnectionProfile) {
-        if ($nic.NetworkCategory -in 'Private','DomainAuthenticated') {
-            Get-NetIPAddress -InterfaceIndex $nic.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-                Where-Object AddressState -eq 'Preferred' | ForEach-Object IPAddress
+        if ([string]$nic.NetworkCategory -in 'Private','DomainAuthenticated') {
+            foreach ($ip in Get-NetIPAddress -InterfaceIndex $nic.InterfaceIndex -AddressFamily IPv4 -AddressState Preferred -ErrorAction SilentlyContinue) {
+                if (!$ip.SkipAsSource) { '{0}|{1}|{2}' -f $ip.InterfaceIndex,$ip.IPAddress,$ip.PrefixLength }
+            }
         }
     }"#;
-    let result =
-        powershell(script).and_then(|mut cmd| capture(&mut cmd, Some(Duration::from_secs(8))));
-    let mut ips: Vec<_> = result
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|s| s.trim().parse().ok())
-        .filter(std::net::Ipv4Addr::is_private)
-        .take(16)
-        .collect();
-    ips.sort();
-    ips.dedup();
-    ips
+    let result = powershell(script)
+        .and_then(|mut cmd| capture(&mut cmd, Some(Duration::from_secs(8))))
+        .map_err(|_| "NIC取得失敗。PowerShell・NetTCPIP権限を確認")?;
+    let nics = parse_nics(&result);
+    if nics.is_empty() {
+        Err("対象NICなし。信頼済みLANのPrivate設定と有効なIPv4を確認")
+    } else {
+        Ok(nics)
+    }
 }
 
 fn action(path: Option<&Path>) -> io::Result<Driver> {

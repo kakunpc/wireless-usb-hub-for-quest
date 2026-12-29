@@ -114,7 +114,7 @@ struct Tunnel {
 }
 
 impl Tunnel {
-    fn start(addr: SocketAddr, method: u8) -> Result<Self> {
+    fn start(addr: SocketAddr, method: u8, pin: Option<String>) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| IO_ERROR)?;
         listener.set_nonblocking(true).map_err(|_| IO_ERROR)?;
         let endpoint = listener.local_addr().map_err(|_| IO_ERROR)?;
@@ -127,7 +127,9 @@ impl Tunnel {
             while !flag.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(30) {
                 match listener.accept() {
                     Ok((local, peer)) if peer.ip() == Ipv4Addr::LOCALHOST => {
-                        if let Ok(target) = remote(addr) {
+                        if let Some(id) = pin {
+                            let _ = crate::secure::relay(local, addr, id, method, &counts, &flag);
+                        } else if let Ok(target) = remote(addr) {
                             let _ = local.set_nonblocking(false);
                             let _ = transport::relay(local, target, method.into(), &flag, &counts);
                         }
@@ -212,26 +214,50 @@ impl Owner {
 }
 
 pub enum Event {
+    Compare(String, Sender<bool>),
+    Paired(Result<()>),
     Driver(Driver),
     Connected(u8),
     Meter(String),
     End(Result<()>),
 }
 
-pub fn run(ip: Ipv4Addr, method: u8, cancel: Arc<AtomicBool>, tx: &Sender<Event>) -> Result<()> {
+pub fn run(
+    ip: Ipv4Addr,
+    method: u8,
+    pin: Option<String>,
+    cancel: Arc<AtomicBool>,
+    tx: &Sender<Event>,
+) -> Result<()> {
     if method > 2 || !ip.is_private() {
         return Err(IO_ERROR);
     }
-    let addr = SocketAddr::from((ip, if method == 0 { 3240 } else { 3241 }));
+    let addr = SocketAddr::from((
+        ip,
+        if pin.is_some() {
+            3242
+        } else if method == 0 {
+            3240
+        } else {
+            3241
+        },
+    ));
     let _client = driver::pin_client().map_err(|_| "usbip-win2のファイルを開けません")?;
     if driver::probe() != Driver::Ready {
         return Err("usbip-win2の検証に失敗しました");
     }
-    let busid = list(addr, method)?;
-    let tunnel = if method == 0 {
+    let busid = if pin.is_some() {
+        let query = Tunnel::start(addr, method, pin.clone())?;
+        list(query.endpoint, 0).map_err(|_| {
+            "認証または一覧取得失敗。鍵・共有先・方式・端末分離・TCP 3242を確認してください"
+        })?
+    } else {
+        list(addr, method)?
+    };
+    let tunnel = if method == 0 && pin.is_none() {
         None
     } else {
-        Some(Tunnel::start(addr, method)?)
+        Some(Tunnel::start(addr, method, pin)?)
     };
     let endpoint = tunnel.as_ref().map_or(addr, |t| t.endpoint);
     let existing = driver::usbip(&["port"])
@@ -265,7 +291,7 @@ pub fn run(ip: Ipv4Addr, method: u8, cancel: Arc<AtomicBool>, tx: &Sender<Event>
         endpoint,
         busid,
     };
-    let mut prev = if method == 0 {
+    let mut prev = if tunnel.is_none() {
         received(ip).unwrap_or_default()
     } else {
         0
