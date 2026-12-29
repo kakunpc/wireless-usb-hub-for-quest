@@ -201,10 +201,11 @@ int main(int argc, char **argv)
     struct in_addr ip;
     assert(!parse_pc("0.0.0.0",&ip) && !parse_pc("10.0.0.256",&ip));
     usbdev d = { .fd=-1, .vid=0xbb4, .numif=1, .busid="1-2" };
-    assert(!start_server(&d,"10.0.0.1",0));
+    assert(!start_server(&d,"10.0.0.1",0,"127.0.0.1"));
     d.pid=0x321;
-    assert(!start_server(&d,"",0));
-    assert(start_server(&d,"10.0.0.1",0));
+    assert(!start_server(&d,"",0,"127.0.0.1"));
+    assert(!start_server(&d,"10.0.0.1",0,"0.0.0.0"));
+    assert(start_server(&d,"10.0.0.1",0,"127.0.0.1"));
     struct sockaddr_in addr = {0};
     socklen_t len = sizeof(addr);
     assert(!getsockname(listener,(struct sockaddr *)&addr,&len));

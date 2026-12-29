@@ -716,6 +716,7 @@ static pthread_mutex_t sockets = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t worker;
 static atomic_int state;
 static int started;
+static int paired;
 
 static int parse_pc(const char *ip, struct in_addr *out)
 {
@@ -827,21 +828,24 @@ static void stop_server(void)
     if (listener >= 0) shutdown(listener, SHUT_RDWR);
     if (client >= 0) shutdown(client, SHUT_RDWR);
     pthread_mutex_unlock(&sockets);
-    pthread_join(worker, NULL);
+    if (!paired) pthread_join(worker, NULL);
+    paired = 0;
     if (device.fd >= 0) close(device.fd);
     free(device.desc);
     started = 0;
 }
 
-static int start_server(usbdev *d, const char *pc, uint16_t port)
+static int start_server(usbdev *d, const char *pc, uint16_t port, const char *local)
 {
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
+    if (!local || inet_pton(AF_INET, local, &addr.sin_addr) != 1 || !addr.sin_addr.s_addr)
+        return 0;
     if (started || !parse_pc(pc, &allowed) || d->vid != 0xbb4 || d->pid != 0x321 || !d->numif)
         return 0;
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return 0;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
     if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) || listen(s, 2)) {
         close(s);
         return 0;
@@ -861,9 +865,9 @@ static int start_server(usbdev *d, const char *pc, uint16_t port)
 
 #ifdef __ANDROID__
 JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
-        JNIEnv *env, jclass cls, jint fd, jbyteArray desc, jstring name, jstring pc, jint method)
+        JNIEnv *env, jclass cls, jint fd, jbyteArray desc, jstring name, jstring pc, jint method, jstring local, jboolean authenticated)
 {
-    if (method < 0 || method > 2) return JNI_FALSE;
+    if (!local || method < 0 || method > 2) return JNI_FALSE;
     if (!desc || !name || !pc || fd < 0 || started) return JNI_FALSE;
     usbdev d = { .desclen = (*env)->GetArrayLength(env, desc) };
     if (d.desclen < 18 || d.desclen > (1 << 20)) return JNI_FALSE;
@@ -882,11 +886,26 @@ JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
     int speed = ioctl(fd, USBDEVFS_GET_SPEED, 0);
     d.speed = speed > 0 ? speed : 3;
     parse_desc(&d);
+    if (authenticated) {
+        // No native TCP listener. Only a private socketpair from the TLS
+        // worker can enter session(), serialized with start and stop.
+        if (d.vid != 0xbb4 || d.pid != 0x321 || !d.numif || (d.fd = dup(fd)) < 0) {
+            free(d.desc);
+            return JNI_FALSE;
+        }
+        device = d;
+        tunnel_method = method;
+        paired = started = 1;
+        state = 1;
+        return JNI_TRUE;
+    }
     const char *ip = (*env)->GetStringUTFChars(env, pc, NULL);
     if (!ip) { free(d.desc); return JNI_FALSE; }
     d.fd = dup(fd);
     tunnel_method = method;
-    int ok = d.fd >= 0 && start_server(&d, ip, method ? 3241 : 3240);
+    const char *bind_ip = (*env)->GetStringUTFChars(env, local, NULL);
+    int ok = d.fd >= 0 && start_server(&d, ip, method ? 3241 : 3240, bind_ip);
+    if (bind_ip) (*env)->ReleaseStringUTFChars(env, local, bind_ip);
     (*env)->ReleaseStringUTFChars(env, pc, ip);
     if (!ok) {
         if (d.fd >= 0) close(d.fd);
@@ -898,6 +917,11 @@ JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
 JNIEXPORT void JNICALL Java_com_questusbip_Native_stop(JNIEnv *env, jclass cls)
 {
     stop_server();
+}
+
+JNIEXPORT void JNICALL Java_com_questusbip_Native_exchange(JNIEnv *env, jclass cls, jint fd)
+{
+    if (paired && state == 1 && fd >= 0 && session(fd, &device)) state = 0;
 }
 
 JNIEXPORT jint JNICALL Java_com_questusbip_Native_state(JNIEnv *env, jclass cls)

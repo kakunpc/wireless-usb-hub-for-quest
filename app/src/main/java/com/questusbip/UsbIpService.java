@@ -4,18 +4,30 @@ import android.app.*;
 import android.content.*;
 import android.hardware.usb.*;
 import android.net.wifi.WifiManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.*;
 import java.util.concurrent.*;
 
 public class UsbIpService extends Service {
     static volatile String status = "停止中";
     static volatile boolean running;
+    static int activeMode, connectionState;
     // Serialize native ownership across service recreation. Never join USB threads on the UI thread.
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private UsbManager usb;
     private String pc, path;
+    private volatile Pairing tls;
+    static boolean legacy;
     private int method;
+    private Network link;
+    private String local;
+
+    @Override public void onCreate() {
+        super.onCreate();
+        Lan.get(this).start();
+    }
     private PowerManager.WakeLock cpu;
     private WifiManager.WifiLock wifi;
     private PendingIntent request;
@@ -42,14 +54,21 @@ public class UsbIpService extends Service {
         nm.createNotificationChannel(new NotificationChannel("usbip", "USB/IP", NotificationManager.IMPORTANCE_LOW));
         startForeground(1, new Notification.Builder(this, "usbip")
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
-                .setContentTitle("VIVE Facial Tracker · " + pc)
+                .setContentTitle("VIVE Facial Tracker · " + (Policy.id(pc) ? pc.substring(0,8) : pc))
                 .setContentText("タップして共有を停止する画面を開く")
                 .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
                         PendingIntent.FLAG_IMMUTABLE)).build());
         running = true;
-        if (!Policy.valid(pc)) return finish("IPv4設定エラー");
+        legacy = intent != null && intent.getBooleanExtra("legacy",false);
+        if (legacy ? !Policy.privateIp(pc) : (!Policy.id(pc) || !Pairing.store(this).contains(pc)))
+            return finish("登録PCを選択してください");
         method = intent.getIntExtra("method", 0);
         if (method < 0 || method >= Policy.MODES.length) return finish("転送方式エラー");
+        activeMode = method;
+        link = Lan.wifi(this);
+        local = Lan.wifiAddress(this, link);
+        if (local == null) return finish("プライベートIPv4のWi-Fiに接続してください");
+        if (!legacy) tls = new Pairing(this, local, pc);
         usb = getSystemService(UsbManager.class);
         try {
             for (UsbDevice d : usb.getDeviceList().values()) {
@@ -85,13 +104,25 @@ public class UsbIpService extends Service {
                     UsbDeviceConnection connection = usb.openDevice(d);
                     if (connection != null) {
                         try {
-                            ok = Native.start(connection.getFileDescriptor(), connection.getRawDescriptors(), path, pc, method);
+                            ok = Native.start(connection.getFileDescriptor(), connection.getRawDescriptors(), path, pc, method, local, !legacy);
                         } finally { connection.close(); } // native owns a duplicate
                     }
                 }
             } catch (RuntimeException ignored) { }
+            if (ok && tls != null) {
+                try {
+                    tls.listen(method,null,() -> main.post(() -> ready(true)));
+                } catch (Exception e) {
+                    main.post(() -> { if (!closed) finish("TLS起動・接続失敗。Wi-Fiと鍵を確認してください"); });
+                }
+                return;
+            }
             boolean started = ok;
-            main.post(() -> {
+            main.post(() -> ready(started));
+        });
+    }
+
+    private void ready(boolean started) {
                 if (closed) return;
                 if (!started) { finish("USB許可・接続または待受ポートを確認してください"); return; }
                 try {
@@ -103,15 +134,19 @@ public class UsbIpService extends Service {
                     wifi.acquire();
                     monitor();
                 } catch (SecurityException e) { finish("ロック取得失敗"); }
-            });
-        });
     }
 
     private void monitor() {
         if (closed) return;
+        if (!link.equals(Lan.wifi(this))
+                || !local.equals(Lan.wifiAddress(this, link))) {
+            finish("Wi-Fiが変更されました。許可PCを再確認してください");
+            return;
+        }
         int state = Native.state();
+        connectionState = state;
         if (state == 0 || !tracker(usb.getDeviceList().get(path))) { finish("切断"); return; }
-        status = (state == 2 ? "PC接続中" : "接続待ち") + " · " + pc + " · " + Policy.MODES[method] + "\nVIVE Facial Tracker " + path;
+        status = (state == 2 ? "PC接続中" : "接続待ち") + " · " + (legacy ? "平文 " + pc : "TLS · " + Pairing.store(this).getString(pc,"") + " " + tls.failure) + " · " + Policy.MODES[method] + "\nQuest " + local + "\nVIVE Facial Tracker " + path;
         main.postDelayed(this::monitor, 500);
     }
 
@@ -126,11 +161,14 @@ public class UsbIpService extends Service {
         main.removeCallbacksAndMessages(null);
         if (registered) unregisterReceiver(result);
         if (request != null) request.cancel();
+        if (tls != null) tls.close();
         worker.execute(Native::stop);
         if (cpu != null && cpu.isHeld()) cpu.release();
         if (wifi != null && wifi.isHeld()) wifi.release();
         if (!status.startsWith("停止中")) status = "停止中";
+        connectionState = 0;
         running = false;
+        Lan.get(this).stop();
         super.onDestroy();
     }
 
