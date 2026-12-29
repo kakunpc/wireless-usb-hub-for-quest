@@ -1,4 +1,4 @@
-name: Test and build APK and relay
+name: Test and build Quest and Windows
 on:
   push:
     branches: [main]
@@ -46,8 +46,20 @@ jobs:
         with:
           persist-credentials: false
       - run: ./scripts/codecs.ps1
-      - run: cargo test --locked --release --manifest-path relay/Cargo.toml
-      - run: cargo build --locked --release --manifest-path relay/Cargo.toml
+      - name: Verify the official x64 package and both Microsoft driver catalogs
+        run: ./scripts/usbip.ps1
+      - run: ./scripts/notices.ps1
+      - name: Mock setup outcomes without starting any installer
+        run: ./tests/driver.ps1
+      - run: cargo fmt --manifest-path relay/Cargo.toml --check
+      - run: cargo clippy --locked --release --manifest-path relay/Cargo.toml --features desktop --all-targets -- -D warnings
+      - run: cargo test --locked --release --manifest-path relay/Cargo.toml --features desktop
+      - run: cargo build --locked --release --manifest-path relay/Cargo.toml --features desktop --bins
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: quest-desktop-windows-x64
+          path: relay/target/release/quest-desktop.exe
+          if-no-files-found: error
       - run: |
           New-Item -ItemType Directory dist
           Copy-Item relay/target/release/quest-relay.exe,app/src/main/assets/THIRD_PARTY.txt,LICENSE,README.md dist

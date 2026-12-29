@@ -11,12 +11,15 @@ public class MainActivity extends Activity {
     private TextView status;
     private Button start;
     private Spinner mode;
+    private Button computers;
+    private Lan lan;
     private int selected;
     private String pending;
 
     private final Runnable refresh = new Runnable() {
         public void run() {
             boolean busy = UsbIpService.running || pending != null;
+            computers.setEnabled(!busy);
             mode.setEnabled(!busy);
             address.setEnabled(!busy);
             start.setEnabled(!busy);
@@ -42,6 +45,21 @@ public class MainActivity extends Activity {
         address.setHint("192.168.1.10");
         address.setText(getPreferences(0).getString("pc", ""));
         panel.addView(address);
+        computers = new Button(this);
+        computers.setText("LAN上のPCを選択");
+        panel.addView(computers);
+        lan = new Lan(this, pcs -> computers.setText("LAN上のPCを選択  (" + pcs + ")"));
+        computers.setOnClickListener(v -> {
+            String[] choices = lan.computers();
+            if (choices.length == 0) {
+                Toast.makeText(this, "PCが見つかりません。IPv4を直接入力できます", Toast.LENGTH_LONG).show();
+                return;
+            }
+            new android.app.AlertDialog.Builder(this).setTitle("PCのIPv4と照合してください")
+                    .setItems(choices, (dialog, i) -> {
+                        if (!UsbIpService.running && lan.contains(choices[i])) address.setText(choices[i]);
+                    }).show();
+        });
         mode = new Spinner(this);
         mode.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, Policy.MODES));
         mode.setSelection(getPreferences(0).getInt("method", 0));
@@ -57,10 +75,17 @@ public class MainActivity extends Activity {
                 return;
             }
             selected = mode.getSelectedItemPosition();
-            getPreferences(0).edit().putString("pc", pc).putInt("method", selected).apply();
-            pending = pc;
-            if (authorized()) launch();
-            else requestPermissions(permissions, 1);
+            new android.app.AlertDialog.Builder(this).setTitle("このPCにUSB操作を許可しますか？")
+                    .setMessage(pc + "  ·  " + Policy.MODES[selected] +
+                            "\n発見情報は未認証です。信頼できるLANでPCのIPv4を確認してください。")
+                    .setNegativeButton("キャンセル", null)
+                    .setPositiveButton("確認して共有", (dialog, which) -> {
+                        if (UsbIpService.running || pending != null) return;
+                        getPreferences(0).edit().putString("pc", pc).putInt("method", selected).apply();
+                        pending = pc;
+                        if (authorized()) launch();
+                        else requestPermissions(permissions, 1);
+                    }).show();
         });
         Button stop = new Button(this);
         stop.setText("共有停止");
@@ -92,6 +117,8 @@ public class MainActivity extends Activity {
         if (code == 1) launch();
     }
 
+    @Override protected void onStart() { super.onStart(); lan.start(); }
+    @Override protected void onStop() { lan.stop(); super.onStop(); }
     @Override protected void onResume() { super.onResume(); refresh.run(); }
     @Override protected void onPause() { status.removeCallbacks(refresh); super.onPause(); }
 }

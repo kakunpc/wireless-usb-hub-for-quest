@@ -10,6 +10,7 @@ import java.util.concurrent.*;
 public class UsbIpService extends Service {
     static volatile String status = "停止中";
     static volatile boolean running;
+    static int activeMode, connectionState;
     // Serialize native ownership across service recreation. Never join USB threads on the UI thread.
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -50,6 +51,7 @@ public class UsbIpService extends Service {
         if (!Policy.valid(pc)) return finish("IPv4設定エラー");
         method = intent.getIntExtra("method", 0);
         if (method < 0 || method >= Policy.MODES.length) return finish("転送方式エラー");
+        activeMode = method;
         usb = getSystemService(UsbManager.class);
         try {
             for (UsbDevice d : usb.getDeviceList().values()) {
@@ -110,6 +112,7 @@ public class UsbIpService extends Service {
     private void monitor() {
         if (closed) return;
         int state = Native.state();
+        connectionState = state;
         if (state == 0 || !tracker(usb.getDeviceList().get(path))) { finish("切断"); return; }
         status = (state == 2 ? "PC接続中" : "接続待ち") + " · " + pc + " · " + Policy.MODES[method] + "\nVIVE Facial Tracker " + path;
         main.postDelayed(this::monitor, 500);
@@ -130,6 +133,7 @@ public class UsbIpService extends Service {
         if (cpu != null && cpu.isHeld()) cpu.release();
         if (wifi != null && wifi.isHeld()) wifi.release();
         if (!status.startsWith("停止中")) status = "停止中";
+        connectionState = 0;
         running = false;
         super.onDestroy();
     }
