@@ -24,6 +24,12 @@
             </intent-filter>
         </activity>
 
+        <activity-alias android:name=".TrackerAttached" android:targetActivity=".MainActivity"
+            android:enabled="false" android:exported="true">
+            <intent-filter><action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" /></intent-filter>
+            <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/tracker" />
+        </activity-alias>
+
         <service android:name=".UsbIpService" android:exported="false" />
     </application>
 </manifest>

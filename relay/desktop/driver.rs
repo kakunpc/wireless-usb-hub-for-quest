@@ -46,7 +46,7 @@ impl Driver {
 }
 
 // No command shell for USB/IP arguments. Never display captured device output.
-fn capture(cmd: &mut Command, timeout: Option<Duration>) -> io::Result<String> {
+pub(super) fn capture(cmd: &mut Command, timeout: Option<Duration>) -> io::Result<String> {
     let mut child = cmd
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
@@ -76,7 +76,7 @@ fn capture(cmd: &mut Command, timeout: Option<Duration>) -> io::Result<String> {
     }
 }
 
-fn powershell(script: &str) -> io::Result<Command> {
+pub(super) fn powershell(script: &str) -> io::Result<Command> {
     let mut buf = [0u16; 512];
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), 512) } as usize;
     if n == 0 || n >= buf.len() {

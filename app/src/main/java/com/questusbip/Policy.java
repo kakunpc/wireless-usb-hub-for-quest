@@ -1,6 +1,13 @@
 package com.questusbip;
 
 final class Policy {
+    static boolean automatic(String configured, String selected, boolean paired, boolean legacy) {
+        return !legacy && paired && id(configured) && configured.equals(selected);
+    }
+
+    static boolean retry(boolean enabled, boolean stopped, boolean connected, boolean permitted) {
+        return enabled && !stopped && (!connected || permitted);
+    }
     static final String[] MODES = {"非圧縮", "LZ4（低遅延）", "Zstandard（高速設定）"};
 
     static boolean id(String value) { return value != null && value.matches("[0-9a-f]{64}"); }

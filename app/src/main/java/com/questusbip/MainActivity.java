@@ -1,6 +1,9 @@
 package com.questusbip;
 
 import android.app.*;
+import android.content.ComponentName;
+import android.content.pm.PackageManager;
+import android.hardware.usb.*;
 import android.content.Intent;
 import android.os.*;
 import android.view.View;
@@ -15,6 +18,35 @@ public class MainActivity extends Activity {
     private Button computers, pair, forget;
     private EditText address;
     private CheckBox legacy;
+    private Button automatic;
+    private String target(){return getPreferences(0).getString("automatic","");}
+    private void configure(String id){
+        if (!getPreferences(0).edit().putString("automatic",id)
+                .putInt("autoMode",mode.getSelectedItemPosition()).commit()) {
+            message="設定を保存できません"; return;
+        }
+        getPackageManager().setComponentEnabledSetting(new ComponentName(this,getPackageName()+".TrackerAttached"),
+            id.isEmpty()?PackageManager.COMPONENT_ENABLED_STATE_DISABLED:PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+            PackageManager.DONT_KILL_APP);
+        message=id.isEmpty()?"自動待機を解除しました":"自動待機を保存しました。今すぐ使う場合は共有開始を押してください";
+    }
+    private void autoStart(Intent intent){
+        if(intent==null || UsbIpService.running || waiting!=null || pending!=null) return;
+        if(UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction())){
+            UsbDevice d=intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            if(d==null || !Policy.tracker(d.getVendorId(),d.getProductId()) ||
+                    !d.equals(getSystemService(UsbManager.class).getDeviceList().get(d.getDeviceName())))return;
+        } else if(!Intent.ACTION_MAIN.equals(intent.getAction())) return;
+        String id=target();
+        if(!Policy.automatic(id,id,Pairing.store(this).contains(id),false))return;
+        selected=id;
+        raw=false;
+        legacy.setChecked(false);
+        method=getPreferences(0).getInt("autoMode",0);
+        mode.setSelection(method);
+        begin(id);
+    }
+    @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);autoStart(intent);}
     private Lan lan;
     private Spinner mode;
     private String selected="", pending, message="";
@@ -40,6 +72,9 @@ public class MainActivity extends Activity {
             boolean known=Pairing.store(MainActivity.this).contains(selected);
             pair.setEnabled(!busy && !known && !legacy.isChecked());
             forget.setEnabled(!busy && known);
+            String id=target();
+            automatic.setText(id.isEmpty()?"選択したPCに自動待機する":"自動待機を解除 · "+lan.title(id));
+            automatic.setEnabled(!busy && (!id.isEmpty() || (known && !legacy.isChecked())));
             diagnostics.setText(lan.report());
             status.setText(UsbIpService.running || message.isEmpty() ? UsbIpService.status : message);
             main.postDelayed(this,500);
@@ -97,6 +132,13 @@ public class MainActivity extends Activity {
         mode.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,Policy.MODES));
         mode.setSelection(getPreferences(0).getInt("method",0));
         settings.addView(mode);
+        automatic=button(settings,"自動待機",v->{
+            if(!target().isEmpty()){configure("");return;}
+            String id=selected;
+            if(!Pairing.store(this).contains(id)||legacy.isChecked())return;
+            new AlertDialog.Builder(this).setMessage(lan.title(id)+" にアプリ起動・対象USB接続時に共有を開始し、切断時は5秒ごとに再待機します。停止は次回起動・再挿入まで有効です。")
+                .setPositiveButton("有効にする",(d,w)->configure(id)).setNegativeButton("戻る",null).show();
+        });
         button(settings,"共有開始",v -> {
             if (waiting!=null || pending!=null || UsbIpService.running) return;
             method=mode.getSelectedItemPosition();
@@ -120,6 +162,7 @@ public class MainActivity extends Activity {
             String id=selected;
             new AlertDialog.Builder(this).setMessage(lan.title(id)+" の登録を削除しますか？再登録時はPC側でも削除してください。")
                 .setPositiveButton("削除",(d,w)->{
+                    if(id.equals(target()))configure("");
                     if (Pairing.store(this).edit().remove(id).commit()) {selected="";message="登録を削除しました";}
                 }).setNegativeButton("戻る",null).show();
         });
@@ -132,6 +175,7 @@ public class MainActivity extends Activity {
         address.setVisibility(View.GONE);
         settings.addView(address);
         legacy.setOnCheckedChangeListener((b,on)->address.setVisibility(on?View.VISIBLE:View.GONE));
+        if(state==null)autoStart(getIntent());
     }
 
     private void enroll(){
@@ -194,6 +238,7 @@ public class MainActivity extends Activity {
     }
     private void launch(){
         if(pending!=null && authorized())startForegroundService(new Intent(this,UsbIpService.class)
+            .putExtra("recover",Policy.automatic(target(),pending,Pairing.store(this).contains(pending),raw))
             .putExtra("pc",pending).putExtra("method",method).putExtra("legacy",raw));
         else if(pending!=null)message="カメラ権限が必要です";
         pending=null;

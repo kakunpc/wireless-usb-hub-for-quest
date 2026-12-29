@@ -31,7 +31,8 @@ public class UsbIpService extends Service {
     private PowerManager.WakeLock cpu;
     private WifiManager.WifiLock wifi;
     private PendingIntent request;
-    private boolean registered;
+    private boolean registered, recover;
+    private int generation;
     private volatile boolean closed;
 
     private final BroadcastReceiver result = new BroadcastReceiver() {
@@ -64,10 +65,17 @@ public class UsbIpService extends Service {
             return finish("登録PCを選択してください");
         method = intent.getIntExtra("method", 0);
         if (method < 0 || method >= Policy.MODES.length) return finish("転送方式エラー");
+        recover=!legacy && intent.getBooleanExtra("recover",false);
+        return attempt();
+    }
+
+    private int attempt(){
+        if(closed)return START_NOT_STICKY;
+        if(!legacy && !Pairing.store(this).contains(pc))return finish("登録が削除されました");
         activeMode = method;
         link = Lan.wifi(this);
         local = Lan.wifiAddress(this, link);
-        if (local == null) return finish("プライベートIPv4のWi-Fiに接続してください");
+        if (local == null) return retry("プライベートIPv4のWi-Fiに接続してください");
         if (!legacy) tls = new Pairing(this, local, pc);
         usb = getSystemService(UsbManager.class);
         try {
@@ -90,11 +98,13 @@ public class UsbIpService extends Service {
                 return START_NOT_STICKY;
             }
         } catch (SecurityException e) { return finish("USB権限エラー"); }
-        return finish("トラッカー未接続");
+        return retry("トラッカー未接続");
     }
 
     private void open() {
         status = "接続準備中";
+        final int turn=++generation;
+        Pairing channel=tls;
         worker.execute(() -> {
             if (closed) return;
             boolean ok = false;
@@ -109,22 +119,26 @@ public class UsbIpService extends Service {
                     }
                 }
             } catch (RuntimeException ignored) { }
-            if (ok && tls != null) {
+            if (ok && channel != null) {
                 try {
-                    tls.listen(method,null,() -> main.post(() -> ready(true)));
+                    channel.listen(method,null,() -> main.post(() -> {if(turn==generation)ready(true);}));
+                    main.post(()->{if(!closed && turn==generation)retry("通信終了");});
                 } catch (Exception e) {
-                    main.post(() -> { if (!closed) finish("TLS起動・接続失敗。Wi-Fiと鍵を確認してください"); });
+                    main.post(() -> { if (!closed && turn==generation) retry("TLS起動・接続失敗。Wi-Fiと鍵を確認してください"); });
                 }
                 return;
             }
             boolean started = ok;
-            main.post(() -> ready(started));
+            main.post(() -> {if(turn==generation)ready(started);});
         });
     }
 
     private void ready(boolean started) {
                 if (closed) return;
-                if (!started) { finish("USB許可・接続または待受ポートを確認してください"); return; }
+                if (!started) {
+                    UsbDevice d=usb.getDeviceList().get(path);
+                    if(Policy.retry(recover,closed,tracker(d),tracker(d) && usb.hasPermission(d))) {retry("USB接続待ち");return;}
+                    finish("USB許可・接続または待受ポートを確認してください"); return; }
                 try {
                     cpu = getSystemService(PowerManager.class).newWakeLock(
                             PowerManager.PARTIAL_WAKE_LOCK, "questusbip:server");
@@ -140,12 +154,12 @@ public class UsbIpService extends Service {
         if (closed) return;
         if (!link.equals(Lan.wifi(this))
                 || !local.equals(Lan.wifiAddress(this, link))) {
-            finish("Wi-Fiが変更されました。許可PCを再確認してください");
+            retry("Wi-Fiが変更されました。許可PCを再確認してください");
             return;
         }
         int state = Native.state();
         connectionState = state;
-        if (state == 0 || !tracker(usb.getDeviceList().get(path))) { finish("切断"); return; }
+        if (state == 0 || !tracker(usb.getDeviceList().get(path))) { retry("切断"); return; }
         status = (state == 2 ? "PC接続中" : "接続待ち") + " · " + (legacy ? "平文 " + pc : "TLS · " + Pairing.store(this).getString(pc,"") + " " + tls.failure) + " · " + Policy.MODES[method] + "\nQuest " + local + "\nVIVE Facial Tracker " + path;
         main.postDelayed(this::monitor, 500);
     }
@@ -158,6 +172,23 @@ public class UsbIpService extends Service {
 
     @Override public void onDestroy() {
         closed = true;
+        releaseAttempt();
+        running = false;
+        Lan.get(this).stop();
+        super.onDestroy();
+    }
+
+    private int retry(String reason){
+        if(closed)return START_NOT_STICKY;
+        if(!recover)return finish(reason);
+        releaseAttempt();
+        status=reason+" · 自動待機中（5秒後に再試行）";
+        main.postDelayed(this::attempt,5000);
+        return START_NOT_STICKY;
+    }
+
+    private void releaseAttempt(){
+        generation++;
         main.removeCallbacksAndMessages(null);
         if (registered) unregisterReceiver(result);
         if (request != null) request.cancel();
@@ -167,9 +198,11 @@ public class UsbIpService extends Service {
         if (wifi != null && wifi.isHeld()) wifi.release();
         if (!status.startsWith("停止中")) status = "停止中";
         connectionState = 0;
-        running = false;
-        Lan.get(this).stop();
-        super.onDestroy();
+        registered=false;
+        request=null;
+        tls=null;
+        cpu=null;
+        wifi=null;
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
