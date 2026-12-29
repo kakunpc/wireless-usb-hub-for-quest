@@ -1,6 +1,8 @@
 package com.questusbip;
 
 final class Policy {
+    static final String[] MODES = {"非圧縮", "LZ4（低遅延）", "Zstandard（高速設定）"};
+
     static boolean tracker(int vendor, int product) {
         return vendor == 0x0bb4 && product == 0x0321;
     }

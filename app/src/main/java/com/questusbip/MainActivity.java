@@ -10,11 +10,14 @@ public class MainActivity extends Activity {
     private EditText address;
     private TextView status;
     private Button start;
+    private Spinner mode;
+    private int selected;
     private String pending;
 
     private final Runnable refresh = new Runnable() {
         public void run() {
             boolean busy = UsbIpService.running || pending != null;
+            mode.setEnabled(!busy);
             address.setEnabled(!busy);
             start.setEnabled(!busy);
             status.setText(UsbIpService.status);
@@ -39,6 +42,10 @@ public class MainActivity extends Activity {
         address.setHint("192.168.1.10");
         address.setText(getPreferences(0).getString("pc", ""));
         panel.addView(address);
+        mode = new Spinner(this);
+        mode.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, Policy.MODES));
+        mode.setSelection(getPreferences(0).getInt("method", 0));
+        panel.addView(mode);
         start = new Button(this);
         start.setText("設定を保存して共有開始");
         panel.addView(start);
@@ -49,7 +56,8 @@ public class MainActivity extends Activity {
                 address.setError("PCのIPv4を入力してください");
                 return;
             }
-            getPreferences(0).edit().putString("pc", pc).apply();
+            selected = mode.getSelectedItemPosition();
+            getPreferences(0).edit().putString("pc", pc).putInt("method", selected).apply();
             pending = pc;
             if (authorized()) launch();
             else requestPermissions(permissions, 1);
@@ -73,7 +81,7 @@ public class MainActivity extends Activity {
 
     private void launch() {
         if (pending != null && authorized()) {
-            startForegroundService(new Intent(this, UsbIpService.class).putExtra("pc", pending));
+            startForegroundService(new Intent(this, UsbIpService.class).putExtra("pc", pending).putExtra("method", selected));
         } else if (pending != null) {
             UsbIpService.status = "停止中 · カメラ権限が必要です";
         }

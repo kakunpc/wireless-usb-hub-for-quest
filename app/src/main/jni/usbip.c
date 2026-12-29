@@ -59,7 +59,7 @@ static void put16(uint8_t *p, uint16_t v) { p[0] = v >> 8; p[1] = v; }
 static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 static uint16_t get16(const uint8_t *p) { return p[0] << 8 | p[1]; }
 
-static int read_full(int s, void *buf, size_t n)
+static int raw_read(int s, void *buf, size_t n)
 {
     uint8_t *p = buf;
     while (n) {
@@ -71,7 +71,7 @@ static int read_full(int s, void *buf, size_t n)
     return 0;
 }
 
-static int write_full(int s, const void *buf, size_t n)
+static int raw_write(int s, const void *buf, size_t n)
 {
     const uint8_t *p = buf;
     while (n) {
@@ -79,6 +79,99 @@ static int write_full(int s, const void *buf, size_t n)
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return -1;
         p += r; n -= r;
+    }
+    return 0;
+}
+
+#include "record.h"
+
+// One accepted session at a time. The worker owns RX. TX is serialized by
+// send_lock during an import. Reset only after joining the reaper.
+static int tunnel_method;
+static struct {
+    q_codec *tx, *rx;
+    uint8_t wire_in[Q_RECORD], wire_out[Q_RECORD], decoded[Q_BLOCK];
+    size_t pos, available;
+    int idle_ms;
+    int64_t second;
+    size_t records, bytes;
+} channel;
+
+static int64_t now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int transfer(int s, uint8_t *p, size_t n, int sending, int64_t deadline)
+{
+    struct pollfd f = { .fd = s, .events = sending ? POLLOUT : POLLIN };
+    while (n) {
+        int64_t left = deadline - now_ms();
+        if (left <= 0) return -1;
+        int ready = poll(&f, 1, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return -1;
+        ssize_t k = sending ? send(s, p, n, MSG_NOSIGNAL | MSG_DONTWAIT)
+                            : recv(s, p, n, MSG_DONTWAIT);
+        if (k < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (k <= 0) return -1;
+        p += k;
+        n -= k;
+    }
+    return 0;
+}
+
+static int read_full(int s, void *buf, size_t n)
+{
+    if (!tunnel_method) return raw_read(s, buf, n);
+    uint8_t *dst = buf, *wire = channel.wire_in;
+    int64_t deadline = now_ms() + 5000;
+    if (n && !channel.available) {
+        // Idle timeout is distinct from the deadline to finish a partial message.
+        if (transfer(s, wire, 1, 0, now_ms() + channel.idle_ms)) return -1;
+        deadline = now_ms() + 5000;
+    }
+    size_t prefix = channel.available ? 0 : 1;
+    while (n) {
+        if (!channel.available) {
+            if (transfer(s, wire+prefix, Q_HEADER-prefix, 0, deadline)) return -1;
+            prefix = 0;
+            size_t body = q_body(channel.rx, wire);
+            if (!body || transfer(s, wire+Q_HEADER, body, 0, deadline)) return -1;
+            channel.available = q_decode(channel.rx, wire, Q_HEADER+body, channel.decoded);
+            if (!channel.available) return -1;
+            int64_t second = now_ms()/1000;
+            if (second != channel.second) {
+                channel.second = second;
+                channel.records = channel.bytes = 0;
+            }
+            channel.bytes += channel.available;
+            if (++channel.records > 65536 || channel.bytes > (256u << 20)) return -1;
+            channel.pos = 0;
+        }
+        size_t k = n < channel.available ? n : channel.available;
+        memcpy(dst, channel.decoded + channel.pos, k);
+        dst += k;
+        n -= k;
+        channel.pos += k;
+        channel.available -= k;
+    }
+    return 0;
+}
+
+static int write_full(int s, const void *buf, size_t n)
+{
+    if (!tunnel_method) return raw_write(s, buf, n);
+    const uint8_t *src = buf;
+    int64_t deadline = now_ms() + 5000;
+    while (n) {
+        size_t block = n < Q_BLOCK ? n : Q_BLOCK;
+        size_t wire = q_encode(channel.tx, src, block, channel.wire_out);
+        if (!wire || transfer(s, channel.wire_out, wire, 1, deadline)) return -1;
+        src += block;
+        n -= block;
     }
     return 0;
 }
@@ -666,6 +759,7 @@ static int serve(int s, usbdev *d)
         setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
         setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
         setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
+        channel.idle_ms = 120000;
         limit.tv_sec = 120;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
         int listening = 1;
@@ -673,6 +767,21 @@ static int serve(int s, usbdev *d)
         return 1;
     }
     return 0;
+}
+
+static int session(int s, usbdev *d)
+{
+    if (!tunnel_method) return serve(s, d);
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    channel.idle_ms = 5000;
+    channel.rx = q_new(tunnel_method, 0);
+    channel.tx = q_new(tunnel_method, 1);
+    int imported = channel.rx && channel.tx && serve(s, d);
+    q_free(channel.rx);
+    q_free(channel.tx);
+    memset(&channel, 0, sizeof(channel));
+    return imported;
 }
 
 static void *accept_thread(void *unused)
@@ -695,7 +804,7 @@ static void *accept_thread(void *unused)
         if (!state) { pthread_mutex_unlock(&sockets); close(s); break; }
         client = s;
         pthread_mutex_unlock(&sockets);
-        int imported = serve(s, &device);
+        int imported = session(s, &device);
         pthread_mutex_lock(&sockets);
         client = -1;
         close(s);
@@ -752,8 +861,9 @@ static int start_server(usbdev *d, const char *pc, uint16_t port)
 
 #ifdef __ANDROID__
 JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
-        JNIEnv *env, jclass cls, jint fd, jbyteArray desc, jstring name, jstring pc)
+        JNIEnv *env, jclass cls, jint fd, jbyteArray desc, jstring name, jstring pc, jint method)
 {
+    if (method < 0 || method > 2) return JNI_FALSE;
     if (!desc || !name || !pc || fd < 0 || started) return JNI_FALSE;
     usbdev d = { .desclen = (*env)->GetArrayLength(env, desc) };
     if (d.desclen < 18 || d.desclen > (1 << 20)) return JNI_FALSE;
@@ -775,7 +885,8 @@ JNIEXPORT jboolean JNICALL Java_com_questusbip_Native_start(
     const char *ip = (*env)->GetStringUTFChars(env, pc, NULL);
     if (!ip) { free(d.desc); return JNI_FALSE; }
     d.fd = dup(fd);
-    int ok = d.fd >= 0 && start_server(&d, ip, 3240);
+    tunnel_method = method;
+    int ok = d.fd >= 0 && start_server(&d, ip, method ? 3241 : 3240);
     (*env)->ReleaseStringUTFChars(env, pc, ip);
     if (!ok) {
         if (d.fd >= 0) close(d.fd);

@@ -7,3 +7,5 @@ local.properties
 .idea/
 captures/
 *.keystore
+/vendor/
+/relay/target/
