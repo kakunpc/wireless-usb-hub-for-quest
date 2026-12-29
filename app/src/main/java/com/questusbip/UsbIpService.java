@@ -15,6 +15,7 @@ public class UsbIpService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private UsbManager usb;
     private String pc, path;
+    private int method;
     private PowerManager.WakeLock cpu;
     private WifiManager.WifiLock wifi;
     private PendingIntent request;
@@ -47,6 +48,8 @@ public class UsbIpService extends Service {
                         PendingIntent.FLAG_IMMUTABLE)).build());
         running = true;
         if (!Policy.valid(pc)) return finish("IPv4設定エラー");
+        method = intent.getIntExtra("method", 0);
+        if (method < 0 || method >= Policy.MODES.length) return finish("転送方式エラー");
         usb = getSystemService(UsbManager.class);
         try {
             for (UsbDevice d : usb.getDeviceList().values()) {
@@ -82,7 +85,7 @@ public class UsbIpService extends Service {
                     UsbDeviceConnection connection = usb.openDevice(d);
                     if (connection != null) {
                         try {
-                            ok = Native.start(connection.getFileDescriptor(), connection.getRawDescriptors(), path, pc);
+                            ok = Native.start(connection.getFileDescriptor(), connection.getRawDescriptors(), path, pc, method);
                         } finally { connection.close(); } // native owns a duplicate
                     }
                 }
@@ -90,7 +93,7 @@ public class UsbIpService extends Service {
             boolean started = ok;
             main.post(() -> {
                 if (closed) return;
-                if (!started) { finish("USB許可・接続またはポート3240を確認してください"); return; }
+                if (!started) { finish("USB許可・接続または待受ポートを確認してください"); return; }
                 try {
                     cpu = getSystemService(PowerManager.class).newWakeLock(
                             PowerManager.PARTIAL_WAKE_LOCK, "questusbip:server");
@@ -108,7 +111,7 @@ public class UsbIpService extends Service {
         if (closed) return;
         int state = Native.state();
         if (state == 0 || !tracker(usb.getDeviceList().get(path))) { finish("切断"); return; }
-        status = (state == 2 ? "PC接続中" : "接続待ち") + " · " + pc + "\nVIVE Facial Tracker " + path;
+        status = (state == 2 ? "PC接続中" : "接続待ち") + " · " + pc + " · " + Policy.MODES[method] + "\nVIVE Facial Tracker " + path;
         main.postDelayed(this::monitor, 500);
     }
 

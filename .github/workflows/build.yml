@@ -1,4 +1,4 @@
-name: Test and build APK
+name: Test and build APK and relay
 on:
   push:
     branches: [main]
@@ -20,10 +20,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Verify and extract codec sources
+        shell: pwsh
+        run: ./scripts/codecs.ps1
       - name: Check wrapper and run host tests
         run: |
           echo 'cb0da6751c2b753a16ac168bb354870ebb1e162e9083f116729cec9c781156b8  gradle/wrapper/gradle-wrapper.jar' | sha256sum -c -
+          cargo --version
           bash tests/run.sh
+          bash tests/bench.sh
       - name: Install SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"'
       - run: ./gradlew --no-daemon assembleDebug
@@ -31,4 +36,23 @@ jobs:
         with:
           name: quest-usbip-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: ./scripts/codecs.ps1
+      - run: cargo test --locked --release --manifest-path relay/Cargo.toml
+      - run: cargo build --locked --release --manifest-path relay/Cargo.toml
+      - run: |
+          New-Item -ItemType Directory dist
+          Copy-Item relay/target/release/quest-relay.exe,app/src/main/assets/THIRD_PARTY.txt,LICENSE,README.md dist
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: quest-relay-windows-x64
+          path: dist/
           if-no-files-found: error
