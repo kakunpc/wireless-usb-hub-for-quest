@@ -21,6 +21,15 @@ public class MainActivity extends Activity {
     private boolean raw;
     private int method;
     private Pairing waiting;
+    private boolean foreground;
+    private Runnable pendingPrompt;
+    private void showPrompt() {
+        if (foreground && pendingPrompt!=null) {
+            Runnable show=pendingPrompt;
+            pendingPrompt=null;
+            show.run();
+        }
+    }
     private AlertDialog prompt;
 
     private final Runnable refresh = new Runnable() {
@@ -129,30 +138,38 @@ public class MainActivity extends Activity {
         if(waiting!=null || lan.local()==null){message="Wi-Fiを確認してください";return;}
         final Pairing task=new Pairing(this,lan.local(),selected);
         waiting=task;
+        lan.start(); // Hold discovery during the explicit, time-limited registration.
         message="鍵を準備中…";
         main.postDelayed(()->{if(waiting==task){cancelPair();message="待機時間切れ。端末分離・VPN・TCP 3242を確認してください";}},120000);
         new Thread(()->{
             String[] candidate={""};
             try{
-                task.listen(3,(code)->{
+                task.listen(4,(code)->{
                     ArrayBlockingQueue<Boolean> answer=new ArrayBlockingQueue<>(1);
                     main.post(()->{
                         if(waiting!=task){answer.offer(false);return;}
-                        prompt=new AlertDialog.Builder(this).setTitle("PCと両方の照合値が一致しますか？")
+                        pendingPrompt=()->prompt=new AlertDialog.Builder(this).setTitle("PCと両方の照合値が一致しますか？")
                                 .setMessage(code+"\n一致した場合だけ両端で登録してください。")
-                                .setPositiveButton("一致・登録",(d,w)->answer.offer(true))
+                                .setPositiveButton("一致・登録",(d,w)->{
+                                    if (waiting==task && answer.offer(true)) {
+                                        message="Questで承認済み。PCの承認と保存を待っています";
+                                    }
+                                })
                                 .setNegativeButton("拒否",(d,w)->answer.offer(false))
                                 .setOnCancelListener(d->answer.offer(false)).show();
+                        showPrompt();
                     });
                     return Boolean.TRUE.equals(answer.poll(70,TimeUnit.SECONDS));
-                },()->main.post(()->{if(waiting==task){lan.pairing=true;lan.refresh();message="PCでこのQuestを選択し「登録」を押してください（120秒）";}}));
+                },()->main.post(()->{if(waiting==task){lan.pairing=true;lan.refresh();message="PCでこのQuestを選択し「初回登録」を押してください（120秒）。照合時はこの画面に戻ってください";}}));
                 candidate[0]=task.registered;
-            }catch(Exception ignored){}finally{
+            }catch(Exception ex){
+                if(task.failure.isEmpty()) task.failure="登録待機に失敗 "+ex.getClass().getSimpleName()+"。Wi-FiとTCP 3242を確認してください";
+            }finally{
                 task.close();
                 main.post(()->{
                     if(waiting!=task)return;
                     cancelPair();
-                    if (candidate[0].isEmpty()) {message="登録中止・認証失敗。PCの選択と登録状態を確認してください";return;}
+                    if (candidate[0].isEmpty()) {message=task.failure.isEmpty() ? "登録中止。PCの選択と登録状態を確認してください" : task.failure;return;}
                     selected=candidate[0];
                     getPreferences(0).edit().putString("selected",selected).apply();
                     message="登録完了。方式を選び、共有開始を押してください";
@@ -161,7 +178,8 @@ public class MainActivity extends Activity {
         },"TLS-enroll").start();
     }
     private void cancelPair(){
-        if(waiting!=null){waiting.close();waiting=null;lan.pairing=false;}
+        if(waiting!=null){waiting.close();waiting=null;lan.pairing=false;lan.stop();}
+        pendingPrompt=null;
         if(prompt!=null){prompt.cancel();prompt=null;}
     }
     private void begin(String target){
@@ -182,7 +200,18 @@ public class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int code,String[] names,int[] results){if(code==1)launch();}
     @Override protected void onStart(){super.onStart();lan.start();}
-    @Override protected void onStop(){cancelPair();lan.stop();super.onStop();}
-    @Override protected void onResume(){super.onResume();refresh.run();}
-    @Override protected void onPause(){main.removeCallbacks(refresh);super.onPause();}
+    @Override protected void onStop(){
+        // Keep the explicit 120-second wait alive while the user operates Windows.
+        // No approval is granted in the background.
+        if (isFinishing()) cancelPair();
+        lan.stop();
+        super.onStop();
+    }
+    @Override protected void onDestroy(){
+        cancelPair();
+        main.removeCallbacksAndMessages(null);
+        super.onDestroy();
+    }
+    @Override protected void onResume(){super.onResume();foreground=true;showPrompt();refresh.run();}
+    @Override protected void onPause(){foreground=false;main.removeCallbacks(refresh);super.onPause();}
 }

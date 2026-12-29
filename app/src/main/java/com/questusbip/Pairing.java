@@ -18,11 +18,13 @@ import java.util.concurrent.*;
 import javax.net.ssl.*;
 
 final class Pairing implements Closeable {
-    private static final String ALIAS = "qusb-tls-v2";
+    private static final String OLD_ALIAS = "qusb-tls-v2";
+    private static final String ALIAS = "qusb-tls-v3";
     private static final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1);
     static { deadlines.setRemoveOnCancelPolicy(true); }
     private static KeyStore.PrivateKeyEntry entry;
     private final SharedPreferences pins;
+    private final Context context;
     private final String expected, address;
     private volatile boolean closed;
     private volatile ServerSocket listener;
@@ -33,6 +35,7 @@ final class Pairing implements Closeable {
     interface Confirm { boolean compare(String code) throws InterruptedException; }
 
     Pairing(Context app, String local, String target) {
+        context = app.getApplicationContext();
         pins = store(app);
         address = local;
         expected = target;
@@ -42,19 +45,29 @@ final class Pairing implements Closeable {
         return app.getSharedPreferences("trusted-pcs", Context.MODE_PRIVATE);
     }
 
-    static synchronized String identity() throws GeneralSecurityException, IOException {
+    private static synchronized String identity() throws GeneralSecurityException, IOException {
+        if (entry == null) throw new KeyStoreException("Identity not initialized");
+        return fingerprint((X509Certificate)entry.getCertificate());
+    }
+
+    static synchronized String initialize(Context context) throws GeneralSecurityException, IOException {
         if (entry == null) {
             KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
             ks.load(null);
-            if (!ks.containsAlias(ALIAS)) {
+            // Existing pins belong to the old identity. Never rotate it under them.
+            String alias = !ks.containsAlias(ALIAS) && !store(context).getAll().isEmpty()
+                    ? OLD_ALIAS : ALIAS;
+            if (!ks.containsAlias(alias)) {
+                if (alias.equals(OLD_ALIAS)) throw new KeyStoreException("Missing registered identity");
                 KeyPairGenerator generator = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
                 generator.initialize(new KeyGenParameterSpec.Builder(ALIAS,
                         KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
                         .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
-                        .setDigests(KeyProperties.DIGEST_SHA256).build());
+                        // TLS may pass a precomputed SHA-256 digest to the Keystore signer.
+                        .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_NONE).build());
                 generator.generateKeyPair();
             }
-            entry = (KeyStore.PrivateKeyEntry)ks.getEntry(ALIAS, null);
+            entry = (KeyStore.PrivateKeyEntry)ks.getEntry(alias, null);
         }
         return fingerprint((X509Certificate)entry.getCertificate());
     }
@@ -89,7 +102,10 @@ final class Pairing implements Closeable {
             public void checkClientTrusted(X509Certificate[] chain, String auth) throws CertificateException {
                 if (chain == null || chain.length != 1) throw new CertificateException();
                 String actual = fingerprint(chain[0]);
-                if (!Policy.acceptKey(enroll, expected, actual, pins.contains(actual))) throw new CertificateException();
+                if (!Policy.acceptKey(enroll, expected, actual, pins.contains(actual))) {
+                    if(enroll) failure=pins.contains(actual) ? "Q3 このPCはQuestに登録済みです。片側のみなら登録を削除して再試行" : "Q3 選択したPCと鍵が異なります。PC名とIDを確認してください";
+                    throw new CertificateException();
+                }
             }
             public void checkServerTrusted(X509Certificate[] chain, String auth) throws CertificateException {
                 throw new CertificateException();
@@ -110,6 +126,7 @@ final class Pairing implements Closeable {
     }
 
     void listen(int method, Confirm confirm, Runnable ready) throws Exception {
+        initialize(context);
         boolean enroll = confirm != null;
         if (closed || (!enroll && !pins.contains(expected))) throw new IOException();
         try (ServerSocket ss = new ServerSocket()) {
@@ -125,10 +142,15 @@ final class Pairing implements Closeable {
                     if (!Policy.privateIp(raw.getInetAddress().getHostAddress())) continue;
                     raw.setTcpNoDelay(true);
                     ScheduledFuture<?> timeout = deadlines.schedule(() -> quiet(raw), 6, TimeUnit.SECONDS);
+                    if (enroll) failure="Q2 TLS 1.3接続に失敗";
                     try (SSLSocket socket = secure(raw, enroll)) {
+                        if (enroll) failure="Q4 PCの登録要求を受信できません";
                         DataInputStream in = new DataInputStream(socket.getInputStream());
                         OutputStream out = socket.getOutputStream();
-                        if (in.readInt() != (0x51540200 | (enroll ? 3 : method))) continue;
+                        if (in.readInt() != (0x51540200 | (enroll ? 4 : method))) {
+                            if (enroll) { failure="登録手順が異なります。同じ配布回のEXEとAPKを使用してください"; return; }
+                            continue;
+                        }
                         String actual = fingerprint((X509Certificate)socket.getSession().getPeerCertificates()[0]);
                         if (!Policy.acceptKey(enroll, expected, actual, pins.contains(actual))) continue;
                         timeout.cancel(false);
@@ -138,16 +160,32 @@ final class Pairing implements Closeable {
                         if (enroll) {
                             socket.setSoTimeout(75000);
                             String code = "PC  " + actual.substring(0,16) + "\nQuest  " + identity().substring(0,16);
-                            if (!confirm.compare(code) || closed || in.readUnsignedByte() != 1) return;
+                            failure="Quest側で拒否または照合時間切れ";
+                            if (!confirm.compare(code) || closed) return;
+                            failure="PC承認待ちで切断。PC側の表示を確認してください";
+                            if (in.readUnsignedByte() != 1) return;
+                            failure="PC表示名の受信失敗";
                             int n = in.readUnsignedByte();
                             if (n < 1 || n > 24) return;
                             byte[] data = new byte[n];
                             in.readFully(data);
                             String name = new String(data, StandardCharsets.US_ASCII);
-                            if (closed || !Policy.label(name) || pins.getAll().size() >= 32 ||
-                                    !pins.edit().putString(actual, name).commit()) return;
+                            if (closed || !Policy.label(name)) return;
+                            if (pins.getAll().size() >= 32) {failure="登録上限32台です";return;}
                             byte[] own = Policy.questName(identity()).getBytes(StandardCharsets.US_ASCII);
-                            out.write(1); out.write(own.length); out.write(own); out.flush(); registered = actual;
+                            failure="PCの登録保存確認を受信できませんでした";
+                            socket.setSoTimeout(10000);
+                            out.write(1); out.write(own.length); out.write(own); out.flush();
+                            if (in.readUnsignedByte()!=2 || closed) return;
+                            failure="Questでの登録保存に失敗しました";
+                            if (!pins.edit().putString(actual, name).commit()) {
+                                pins.edit().remove(actual).commit();
+                                return;
+                            }
+                            registered = actual;
+                            failure="PCへの完了通知に失敗。双方の登録状態を確認してください";
+                            out.write(2); out.flush();
+                            failure="";
                             return;
                         }
                         socket.setSoTimeout(125000);
@@ -155,8 +193,11 @@ final class Pairing implements Closeable {
                     } finally { timeout.cancel(false); }
                 } catch (IOException | GeneralSecurityException bad) {
                     if (closed) return;
-                    failure = "TLS認証・通信失敗。登録鍵、方式、LANを確認";
-                    if (enroll) throw bad;
+                    if (!enroll || failure.isEmpty()) failure = "TLS認証・通信失敗。登録鍵、方式、LANを確認";
+                    if (enroll) {
+                        if(failure.startsWith("Q2")) failure+=" ("+bad.getClass().getSimpleName()+")";
+                        throw bad;
+                    }
                     Thread.sleep(150);
                 } finally { active = null; }
             }

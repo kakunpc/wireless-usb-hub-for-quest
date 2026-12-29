@@ -47,7 +47,7 @@ final class Lan {
         app = context;
         new Thread(() -> {
             try {
-                String key = Pairing.identity();
+                String key = Pairing.initialize(app);
                 main.post(() -> own = key);
             } catch (Exception ex) { main.post(() -> error = "端末鍵を準備できません"); }
         },"TLS-key").start();

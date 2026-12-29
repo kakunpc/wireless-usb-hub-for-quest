@@ -97,7 +97,10 @@ pub(super) async fn open(
     trust: Trust,
     method: u8,
 ) -> io::Result<(TlsStream<TcpStream>, String)> {
-    if matches!(trust, Trust::Enroll(_)) != (method == 3) || method > 3 {
+    if !matches!(
+        (&trust, method),
+        (Trust::Enroll(_), 4) | (Trust::Pinned(_), 0..=2)
+    ) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let client = ClientConfig::builder_with_provider(Arc::new(provider()))
@@ -114,7 +117,8 @@ pub(super) async fn open(
     tcp.set_nodelay(true)?;
     let mut tls = TlsConnector::from(Arc::new(client))
         .connect(ServerName::try_from("quest-usb.local").unwrap(), tcp)
-        .await?;
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let cert = tls
         .get_ref()
         .1
@@ -147,11 +151,16 @@ pub fn pair(
     let me = Identity::load().map_err(|_| "PCの保護鍵を読み込めません")?;
     let rt = runtime().map_err(|_| "TLS初期化失敗")?;
     let (mut tls, id) = rt
-        .block_on(async { timeout(LIMIT, open(addr, &me, Trust::Enroll(expected), 3)).await })
+        .block_on(async { timeout(LIMIT, open(addr, &me, Trust::Enroll(expected), 4)).await })
         .map_err(|_| {
             "応答なし。Questで登録待機を開始し、端末分離・VPN・TCP 3242を確認してください"
         })?
-        .map_err(|_| "ペアリングできません。相手の鍵・待機状態・LANを確認してください")?;
+        .map_err(|e| match e.kind(){
+            io::ErrorKind::ConnectionRefused => "P1 QuestがTCP 3242を受け付けません。先にQuestで「初回ペアリングを待つ」を押してください",
+            io::ErrorKind::InvalidData => "P2 TLS認証失敗。Questの表示と選択した端末IDを確認してください",
+            io::ErrorKind::ConnectionReset|io::ErrorKind::UnexpectedEof|io::ErrorKind::PermissionDenied => "P3 登録応答前に切断。Questの表示、登録済みPC、両アプリの版を確認してください",
+            _ => "P4 通信失敗。Questの待機画面とWi-Fiを確認してください",
+        })?;
     if identity::saved().iter().any(|(key, _)| *key == id) {
         return Err("既に登録済みです。再登録は双方の登録削除後に行ってください");
     }
@@ -192,10 +201,27 @@ pub fn pair(
             }
         })
         .map_err(|_| "照合時間切れ")?
-        .map_err(|_| "Questで拒否または切断されました")?;
+        .map_err(|_| {
+            "Questの承認を受信できません。Questで先に承認し、画面を閉じずに再試行してください"
+        })?;
     check()?;
     identity::remember(&id, &name)
-        .map_err(|_| "保存失敗。双方で登録を削除してから再登録してください")
+        .map_err(|_| "PCで保存失敗。登録上限32台と保存先の書き込み権限を確認してください")?;
+    let ack = rt.block_on(async {
+        timeout(LIMIT, async {
+            tls.write_u8(2).await?;
+            tls.flush().await?;
+            tls.read_u8().await
+        })
+        .await
+    });
+    if !matches!(ack, Ok(Ok(2))) {
+        identity::forget(&id).map_err(|_| "完了確認失敗。PC側の仮登録を削除してください")?;
+        return Err(
+            "Questの保存完了を確認できません。Questに登録が残った場合は削除して再試行してください",
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn stream(

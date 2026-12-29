@@ -104,3 +104,56 @@ fn authenticated_duplex() {
         }
     });
 }
+
+#[test]
+fn enrollment_requires_both_saves() {
+    use crate::{identity, session::Event};
+    use std::sync::mpsc;
+    let pc = Identity::load().unwrap();
+    let quest = Identity::generate().unwrap();
+    for complete in [false, true] {
+        let srv = server(&quest, &pc);
+        let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        host.set_nonblocking(true).unwrap();
+        let addr = host.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            runtime().unwrap().block_on(async {
+                let listener = TcpListener::from_std(host).unwrap();
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = srv.accept(tcp).await.unwrap();
+                let mut hello = [0; 4];
+                tls.read_exact(&mut hello).await.unwrap();
+                assert_eq!(&hello, b"QT\x02\x04");
+                tls.write_u8(1).await.unwrap();
+                tls.flush().await.unwrap();
+                assert_eq!(tls.read_u8().await.unwrap(), 1);
+                let mut buf = vec![0; tls.read_u8().await.unwrap() as usize];
+                tls.read_exact(&mut buf).await.unwrap();
+                assert!(identity::name_ok(std::str::from_utf8(&buf).unwrap()));
+                for b in b"\x01\x05Quest" {
+                    tls.write_u8(*b).await.unwrap();
+                    tls.flush().await.unwrap();
+                }
+                assert_eq!(tls.read_u8().await.unwrap(), 2);
+                if complete {
+                    tls.write_u8(2).await.unwrap();
+                    tls.flush().await.unwrap();
+                }
+            })
+        });
+        let (tx, rx) = mpsc::channel();
+        let approve = std::thread::spawn(move || {
+            let Event::Compare(_, reply) = rx.recv().unwrap() else {
+                panic!()
+            };
+            reply.send(true).unwrap();
+        });
+        let result = pair(addr, Some(quest.id.clone()), &tx, &AtomicBool::new(false));
+        drop(tx);
+        worker.join().unwrap();
+        approve.join().unwrap();
+        assert_eq!(result.is_ok(), complete, "{result:?}");
+        assert_eq!(identity::saved().len(), usize::from(complete));
+    }
+    identity::forget(&quest.id).unwrap();
+}
