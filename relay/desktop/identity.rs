@@ -29,7 +29,7 @@ pub fn fingerprint(cert: &[u8]) -> String {
         })
 }
 
-fn protect(input: &[u8], encrypt: bool) -> io::Result<Zeroizing<Vec<u8>>> {
+pub(super) fn protect(input: &[u8], encrypt: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     if input.is_empty() || input.len() > 65536 {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -120,7 +120,7 @@ impl Identity {
         })
     }
 }
-fn root() -> io::Result<PathBuf> {
+pub(super) fn root() -> io::Result<PathBuf> {
     #[cfg(test)]
     let dir = std::env::temp_dir().join(format!(
         "qusb-tests-{}-{:?}",

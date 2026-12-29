@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod automation;
 mod discovery;
 mod driver;
 mod identity;
@@ -43,6 +44,7 @@ const PAIR: i32 = 25;
 const FORGET: i32 = 26;
 const PCNAME: i32 = 27;
 const SAVE: i32 = 28;
+const AUTO: i32 = 30;
 const LEGACY: i32 = 29;
 const MODES: [&str; 3] = [
     "非圧縮  /  USB/IP",
@@ -88,6 +90,7 @@ struct Ui {
     rx: Receiver<Event>,
     closing: bool,
     notices: bool,
+    auto: automation::Auto,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -258,6 +261,13 @@ impl Ui {
             [24, 554, 440, 30],
             0,
         );
+        add(
+            AUTO,
+            "BUTTON",
+            "VRCFT連携を有効化（選択した登録済みQuest）",
+            [24, 590, 582, 37],
+            0,
+        );
         add(LICENSE, "BUTTON", "ライセンス", [475, 547, 132, 38], 0);
         add(
             NOTICES,
@@ -271,7 +281,7 @@ impl Ui {
             left: 0,
             top: 0,
             right: px(630),
-            bottom: px(602),
+            bottom: px(642),
         };
         AdjustWindowRectExForDpi(
             &mut bounds,
@@ -294,8 +304,24 @@ impl Ui {
     unsafe fn buttons(&self) {
         let idle = self.phase == Phase::Idle && !self.closing;
         let free = idle && self.driver != Driver::Checking;
-        for id in [DEVICES, IP, MODE, PCNAME, SAVE, PAIR, FORGET, LEGACY] {
+        for id in [DEVICES, IP, MODE, PCNAME, SAVE, PAIR, FORGET, LEGACY, AUTO] {
             self.set(id, idle);
+        }
+        if let Some(id) = &self.auto.id {
+            self.text(
+                AUTO,
+                &format!(
+                    "VRCFT連携を解除 · {} · 5秒間隔 {}",
+                    &id[..8],
+                    if self.auto.paused {
+                        "（一時停止）"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        } else {
+            self.text(AUTO, "VRCFT連携を有効化（選択した登録済みQuest）");
         }
         self.set(PROBE, free && self.driver != Driver::Restart);
         self.set(INSTALL, free && self.driver == Driver::Absent);
@@ -331,7 +357,7 @@ impl Ui {
         match id {
             LICENSE => {
                 self.notices = !self.notices;
-                for item in (1..=5).chain(PC..=METER).chain(SCAN..=LEGACY) {
+                for item in (1..=5).chain(PC..=METER).chain(SCAN..=AUTO) {
                     ShowWindow(
                         self.control(item),
                         if self.notices { SW_HIDE } else { SW_SHOW },
@@ -398,6 +424,38 @@ impl Ui {
                     );
                 }
             }
+            AUTO if self.phase == Phase::Idle => {
+                let id = if self.auto.id.is_some() {
+                    if !self.confirm("VRCFT連携とログイン時の監視を解除しますか？")
+                    {
+                        return;
+                    }
+                    None
+                } else {
+                    let Some(p) = self
+                        .peers
+                        .get(self.selected(DEVICES).wrapping_sub(1))
+                        .filter(|p| p.saved)
+                    else {
+                        self.text(STATUS, "先に登録済みQuestを選択してください");
+                        return;
+                    };
+                    if !self.confirm(&format!("{} · {} にVRCFT起動中、自動接続します。切断時は5秒後に再試行します。現在と次回以降のログイン時にこのEXEの監視用プロセスを起動します。EXEの保存場所を固定してください。",p.name,&p.id[..8])){return}
+                    Some(p.id.clone())
+                };
+                if automation::configure(id.as_deref()).is_err() {
+                    self.text(
+                        STATUS,
+                        "連携設定に失敗しました。保存場所とスタートアップの権限を確認",
+                    );
+                    return;
+                }
+                self.auto = automation::Auto {
+                    id,
+                    ..Default::default()
+                };
+                self.text(STATUS, "VRCFT連携の設定を変更しました");
+            }
             FORGET if self.phase == Phase::Idle => {
                 if let Some(p) = self.peers.get(self.selected(DEVICES).wrapping_sub(1)) {
                     if p.saved
@@ -406,6 +464,10 @@ impl Ui {
                             p.name
                         ))
                     {
+                        if self.auto.id.as_ref() == Some(&p.id) {
+                            self.text(STATUS, "先にVRCFT連携を解除してください");
+                            return;
+                        }
                         if identity::forget(&p.id).is_ok() {
                             self.reload();
                             self.text(STATUS, "登録を削除しました");
@@ -483,19 +545,28 @@ impl Ui {
                     );
                     return;
                 }
-                self.cancel = Arc::default();
-                self.phase = self.phase.next(CONNECT);
-                self.text(STATUS, "ドライバー・接続先・トラッカーを確認中…");
-                self.text(METER, "");
-                let cancel = self.cancel.clone();
-                std::thread::spawn(move || {
-                    let result = session::run(ip, method as u8, pin, cancel, &tx);
-                    let _ = tx.send(Event::End(result));
-                });
+                self.auto.paused = self.auto.id.is_some();
+                self.connect(ip, method as u8, pin);
             }
-            DISCONNECT if self.phase != Phase::Idle => self.disconnect(),
+            DISCONNECT if self.phase != Phase::Idle => {
+                self.auto.paused = self.auto.id.is_some();
+                self.disconnect()
+            }
             _ => {}
         }
+        self.buttons();
+    }
+    unsafe fn connect(&mut self, ip: std::net::Ipv4Addr, method: u8, pin: Option<String>) {
+        let tx = self.tx.clone();
+        self.cancel = Arc::default();
+        self.phase = self.phase.next(CONNECT);
+        self.text(STATUS, "ドライバー・接続先・トラッカーを確認中…");
+        self.text(METER, "");
+        let cancel = self.cancel.clone();
+        std::thread::spawn(move || {
+            let result = session::run(ip, method, pin, cancel, &tx);
+            let _ = tx.send(Event::End(result));
+        });
         self.buttons();
     }
     unsafe fn disconnect(&mut self) {
@@ -531,6 +602,9 @@ impl Ui {
                 }
                 Event::Meter(s) => self.text(METER, &s),
                 Event::End(result) => {
+                    self.auto.started = false;
+                    self.auto.next =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
                     self.phase = self.phase.next(0);
                     self.active.store(false, Ordering::Release);
                     self.text(METER, "");
@@ -553,6 +627,35 @@ impl Ui {
                 DestroyWindow(self.window);
             }
             return;
+        }
+        if self.auto.id.is_some()
+            && self
+                .auto
+                .next
+                .is_none_or(|t| std::time::Instant::now() >= t)
+        {
+            self.auto.next = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            if let Some(live) = automation::running() {
+                let peers = self.directory.lock().unwrap().peers();
+                let target = self.auto.candidate(live, &peers);
+                if !live
+                    && self.auto.started
+                    && matches!(self.phase, Phase::Connecting | Phase::Connected)
+                {
+                    self.disconnect();
+                }
+                if self.phase.can_connect(self.driver)
+                    && !self.notices
+                    && self.field(IP).is_empty()
+                    && SendMessageW(self.control(LEGACY), BM_GETCHECK, 0, 0) == 0
+                {
+                    if let Some(p) = target {
+                        self.auto.started = true;
+                        self.connect(p.ip, p.method, Some(p.id));
+                    }
+                }
+                self.buttons();
+            }
         }
         if self.phase != Phase::Idle
             || SendMessageW(self.control(DEVICES), CB_GETDROPPEDSTATE, 0, 0) != 0
@@ -676,7 +779,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 }
 
 fn main() {
-    launch(false);
+    if std::env::args().nth(1).as_deref() == Some("--watch") {
+        automation::watch();
+        return;
+    }
+    if automation::single("Local\\QuestUsbIpGui") {
+        launch(false);
+    }
 }
 
 fn launch(smoke: bool) {
@@ -734,13 +843,14 @@ fn launch(smoke: bool) {
             rx,
             closing: false,
             notices: false,
+            auto: Default::default(),
         };
         ui.layout();
         if smoke {
             // Hidden window only. Never start discovery, inspect the PC, run
             // the installer, or communicate with a driver in the smoke test.
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-            for id in PC..=NOTICES {
+            for id in PC..=AUTO {
                 assert!(!ui.control(id).is_null());
             }
             assert_eq!(ui.selected(MODE), 0);
@@ -763,6 +873,7 @@ fn launch(smoke: bool) {
         if let Ok(me) = identity::Identity::load() {
             ui.text(PCNAME, &identity::label(&me.id));
         }
+        ui.auto.id = automation::target();
         ui.reload();
         ui.command(PROBE);
         APP.with(|cell| *cell.borrow_mut() = Some(ui));

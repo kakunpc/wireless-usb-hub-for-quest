@@ -4,6 +4,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,11 +32,63 @@ jobs:
           bash tests/bench.sh
       - name: Install SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"'
-      - run: ./gradlew --no-daemon assembleDebug
+      - run: ./gradlew --no-daemon assembleRelease
+        env:
+          QUEST_VERSION_CODE: ${{ github.run_number }}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: quest-usbip-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: unsigned-input
+          retention-days: 1
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-input
+      - name: Install signing tools
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0"'
+      - name: Generate disposable signer outside main
+        if: github.ref != 'refs/heads/main' || github.event_name == 'pull_request' || github.repository != 'kakunpc/wireless-usb-hub-for-quest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $rsa=[Security.Cryptography.RSA]::Create(3072)
+          $req=[Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=Quest USB IP Android Release",$rsa,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)
+          $now=[datetimeoffset]::UtcNow
+          $cert=$req.CreateSelfSigned($now.AddDays(-1),$now.AddYears(40))
+          $pass=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+          $pfx=$cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12,$pass)
+          $fingerprint=$cert.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256).ToLowerInvariant()
+          "TEST_BUNDLE=$pass.$([Convert]::ToBase64String($pfx))" >> $env:GITHUB_ENV
+          "TEST_CERT=$fingerprint" >> $env:GITHUB_ENV
+      - name: Sign and verify APK without checking out project code
+        env:
+          RELEASE_BUNDLE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.repository == 'kakunpc/wireless-usb-hub-for-quest' && secrets.QUEST_ANDROID_SIGNING || '' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          key="$RUNNER_TEMP/quest.p12"
+          trap 'rm -f "$key"' EXIT
+          bundle="${TEST_BUNDLE:-$RELEASE_BUNDLE}"
+          expected="${TEST_CERT:-e7a215c13ddb6673693af63bf055f405212e95218ebd472b35ed61d6cb504c75}"
+          [[ "$bundle" == *.* ]]
+          export STORE_PASS="${bundle%%.*}"
+          echo "::add-mask::$STORE_PASS"
+          printf '%s' "${bundle#*.}" | base64 -d > "$key"
+          unset bundle RELEASE_BUNDLE TEST_BUNDLE
+          "$signer" sign --ks "$key" --ks-type PKCS12 --ks-pass env:STORE_PASS --key-pass env:STORE_PASS --out quest-usbip.apk app-release-unsigned.apk
+          "$signer" verify --verbose --print-certs quest-usbip.apk | tee verification.txt
+          grep -Fx "Signer #1 certificate SHA-256 digest: $expected" verification.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ${{ env.TEST_CERT && 'test-only-disposable-apk' || 'quest-usbip-apk' }}
+          path: quest-usbip.apk
           if-no-files-found: error
 
   windows:

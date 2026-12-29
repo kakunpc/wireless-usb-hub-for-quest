@@ -6,18 +6,32 @@
 
 ## まず使うには
 
-[GitHub Actions](https://github.com/kakunpc/wireless-usb-hub-for-quest/actions) で同じ成功runのArtifactsから **quest-desktop-windows-x64** と **quest-usbip-apk** をダウンロードして展開します。Windows側で使うのは `quest-desktop.exe` だけです。通常の接続操作にターミナル、別起動の中継、Apple Bonjourは必要ありません。旧CLI版は互換用に残しています。
+[GitHub Actions](https://github.com/kakunpc/wireless-usb-hub-for-quest/actions) で **mainブランチ** の同じ成功runのArtifactsから **quest-desktop-windows-x64** と **quest-usbip-apk** をダウンロードして展開します。Windows側で使うのは `quest-desktop.exe` だけです。通常の接続操作にターミナル、別起動の中継、Apple Bonjourは必要ありません。旧CLI版は互換用に残しています。
 
 ### 初回
 
 1. Windows x64 PCとQuest Proを信頼できる同じプライベートLANにつなぎます。PCのネットワークがパブリックの場合、Windows側は自動発見・広告を開始しません。アプリはネットワーク設定やファイアウォール規則を変更しません。
 2. Windowsで通常権限でEXEを開きます。「検証済み」の場合は導入済みなので次へ進みます。「未導入」のときだけ「初回セットアップ」を押します。**復元ポイントを先に作成することを推奨します。すべてのUSB 3.0ハブが再起動するため、転送・録音・通話などを終了してください。** 警告を確認し、UACと公式インストーラーの画面に従います。既定の導入先とClientを維持し、完了後は手動でWindowsを再起動してEXEを開き直します。再起動を自動実行しません。
-3. QuestにAPKを一度導入して開き、トラッカーをUSB-Cに接続します。既存のデバッグ版とは署名鍵が異なる場合があります。アプリはUSBを挿しただけでは起動しません。
+3. QuestにAPKを一度導入して開き、トラッカーをUSB-Cに接続します。既存のデバッグ版とは署名鍵が異なる場合があります。初期設定ではUSBを挿しても起動しません。
 4. WindowsのPC表示名を確認します。Questの「PCを選択」でその名前とIDを選び「初回ペアリングを待つ」を押します。120秒以内にWindowsでQuest名を選び「初回登録」を押します。**両画面のPCとQuestの照合値をそれぞれ全桁比較し、両方一致した場合だけ両側で承認**してください。別の人から届いた照合値や名前だけで承認しないでください。
 5. Questで登録したPCと転送方式を選び「共有開始」を押してカメラとUSBの許可を与えます。Windowsで登録済みQuestと同じ方式を選び「接続」を押します。一覧が旧型トラッカー1台だけの場合に公式クライアントで接続します。
 6. まず非圧縮で確認し、その後停止してLZ4とZstandardを比較します。通常接続は全方式でQuest→PCの中継データを計測します。転送量の比は圧縮レコードヘッダー込みで、TLSとネットワークのヘッダーを含みません。
 
-### 2回目以降と終了
+### 上書き更新とペアリングの維持
+
+**通常利用にはmainの quest-usbip-apk 内の quest-usbip.apk を使ってください。** 以前のCIデバッグ版の一時鍵は残っていないため、初回移行だけ旧アプリをアンインストールし、設定・登録をやり直します。PC側の古いQuest登録も該当分だけ削除してください。以後は同じ署名の新しいAPKを上書きインストールし、アプリデータは消さないでください。ADBを使う場合は `adb install -r quest-usbip.apk` です。署名エラー時は削除する前に取得元と版を確認してください。
+
+forkのmainは専用ジョブでActions Secret `QUEST_ANDROID_SIGNING` を使用し、署名後に公開証明書SHA-256 `e7a215c13ddb6673693af63bf055f405212e95218ebd472b35ed61d6cb504c75` と照合します。applicationIdは com.questusbip、versionCodeは1000＋ワークフロー実行番号です。ワークフローの新規作成・改名時は番号の逆行に注意してください。PRの test-only-disposable-apk は使い捨て署名です。unsigned-input は署名前の中間ファイルです。どちらも通常の更新には使いません。署名鍵の保管先はActions Secretsのみです。削除・置換・リポジトリ喪失で同じ署名による更新ができなくなるので、書き込み権限とワークフロー変更を厳格に管理してください。
+
+### 自動待機とVRCFT連携（両方とも初期値OFF）
+
+1. 手動接続を確認したら切断しQuestで共有停止します。Questで登録済みPCと方式を選び「選択したPCに自動待機する」を有効にします。設定直後は「共有開始」、次回からはアプリ起動または旧型トラッカーのUSB接続で待ち受けます。USBの起動先選択や権限確認が出たら許可してください。Quest本体の電源投入だけでは開始しません。
+2. WindowsではEXEを自分だけが書き込める固定フォルダーに置き、登録済みQuestを選び「VRCFT連携を有効化」を押します。確認すると現在のユーザーのログイン時起動（HKCUのRun、QuestUsbIpVrcft）に同じEXEの --watch を登録し、その場でも監視を始めます。管理者権限やサービスは使いません。監視は同じWindowsセッションの VRCFaceTracking.exe を約3秒ごとに調べ、起動時にGUIを開きます。プロセス名は開始の合図だけで、接続には登録鍵と相互TLSが必要です。
+3. VRCFT実行中、選択した登録IDの共有中広告を約5秒ごとに確認し、広告の方式で接続します。手動IP欄は空、平文モードはOFFにします。通信エラー後は前の処理が終了してから約5秒後に再試行します。Wi-Fi変更、USB抜去時もQuestは通知付きサービスで再待機します。障害検知、OSスリープ、権限要求、探索やドライバー処理にかかる時間は別です。mDNS遮断時は両側でUDP探索を再実行してください。許可拒否・強制終了後は手動操作が必要です。
+4. Windowsの「切断」は次のVRCFT起動まで自動接続を一時停止します。VRCFT終了時は自動で開始した接続だけを切断します。手動接続は自動復旧の対象外です。GUIを閉じても連携監視は残ります。EXEの移動・更新前は連携を解除し、数秒待ってからGUIを閉じてください。更新後に再度有効化します。Questの「共有停止」は次の起動・再挿入まで有効です。完全に止めるには両側の自動設定を解除します。
+5. 実機では両方の起動順、Virtual Desktopへの画面切替、Wi-Fi切断・DHCP変更、USB抜き差し、手動停止後の再接続抑止、VRCFT再起動、APK上書き後の登録維持を確認してください。Horizon OSのバックグラウンド制限やUSB関連付けにより、アプリを自分で開く必要がある場合があります。
+
+### 2回目以降と終了（手動モード）
 
 - 両アプリを開き、Questで登録済みPCを選び「共有開始」、Windowsで登録済みQuestを選び「接続」を押します。DHCPでIPが変わっても鍵が同じなら再登録不要です。通信中にネットワークが変わったら停止して再探索します。自動接続はしません。
 - 登録は各側で個別に削除します。再インストール、鍵変更、片側だけの登録成功時は共有を止め、双方の旧登録を削除して照合し直してください。旧版の保存IPは登録に使いません。
@@ -80,7 +94,7 @@ mDNSの _qusb-pc._tcp と _qusb-hmd._tcp（v=2、modes=012、TCP 3242）で名�
 - 通常は登録済みPCを1台選び、明示的に共有します。互換モードのみPCのIPv4を入力し平文共有を承認します。CAMERAとhorizonos.permission.USB_CAMERAを使用します。録音権限は使いません。
 - 旧CLI互換の[標準USB/IP](https://docs.kernel.org/usb/usbip_protocol.html)にはこの構成で暗号化も暗号学的な認証もありません。映像や制御データは平文で流れます。許可PCは機器を直接操作できます。IPv4の一致だけでは端末の本人性を確認できず、DHCP再割り当て、同一NAT配下、通信の盗聴・改ざんに注意が必要です。VID/PIDも機器の真正性を証明しません。
 - 旧CLI互換ではQuestのWi-FiのプライベートIPv4で選択した方のTCPポートだけを待ち受けます。TCP接続の成立自体は防げません。accept直後に送信元を照合し、不一致ならUSB/IP要求を読む前に閉じます。信頼できる隔離LANでPCのIPを予約し、ルーターのポート転送や公衆Wi-Fiは使わないでください。未設定、ホスト名、IPv6、先頭ゼロ付き表記、ループバック等では起動しません。
-- 共有中は画面を離れてもフォアグラウンドサービスが動きます。機器一覧の取得だけなら待機を継続します。インポート後の切断、USB取り外し、共有停止で終了します。再接続時は再度開始してください。PCの突然の電源断は検出まで時間がかかります。初期通信は5秒、インポート後は120秒の受信待ちタイムアウトがあります。待機を終えるときも「共有停止」を押してください。
+- 共有中は画面を離れてもフォアグラウンドサービスが動きます。機器一覧の取得だけなら待機を継続します。手動モードはインポート後の切断、USB取り外し、共有停止で終了します。自動待機を有効にした場合のみ再試行します。PCの突然の電源断は検出まで時間がかかります。初期通信は5秒、インポート後は120秒の受信待ちタイムアウトがあります。待機を終えるときも「共有停止」を押してください。
 - **ファームウェア更新は必ずPCへのUSB直結で行ってください。** ベンダー制御要求は転送されます。更新コマンドを識別して遮断する機能はありません。更新モード等の別IDは共有対象外です。
 
 - 旧CLIの圧縮トンネルも平文です。XXH32は偶発的な破損の検出用で認証機能はありません。信頼できるPC上でのみ中継を使ってください。PCの他のローカルプロセスもloopbackに接続できます。機器情報と映像はUSB/IP接続相手以外に送らず、ファイル保存しません。中継が表示するのは宛先、方式、統計とエラーです。
@@ -104,7 +118,7 @@ Get-FileHash .\gradle\wrapper\gradle-wrapper.jar -Algorithm SHA256
 & "$env:ANDROID_HOME\platform-tools\adb.exe" install -r .\app\build\outputs\apk\debug\app-debug.apk
 ```
 
-[Gradle公式チェックサム](https://gradle.org/release-checksums/)の8.7 Wrapper JARは `cb0da6751c2b753a16ac168bb354870ebb1e162e9083f116729cec9c781156b8` です。配布ZIPのSHA-256はgradle-wrapper.propertiesに固定しています。Linuxでも先に `pwsh -File ./scripts/codecs.ps1` を実行し、`./gradlew --no-daemon assembleDebug` を使用します。Actionsの成功した実行からもArtifactsの `quest-usbip-apk`、`quest-desktop-windows-x64` と `quest-relay-windows-x64` を取得できます。APKはデバッグ署名です。中継は署名なしのユーザー空間CLIです。署名鍵が異なるAPKは上書きできません。継続利用時は同じローカル鍵でビルドしてください。
+[Gradle公式チェックサム](https://gradle.org/release-checksums/)の8.7 Wrapper JARは `cb0da6751c2b753a16ac168bb354870ebb1e162e9083f116729cec9c781156b8` です。配布ZIPのSHA-256はgradle-wrapper.propertiesに固定しています。Linuxでも先に `pwsh -File ./scripts/codecs.ps1` を実行し、`./gradlew --no-daemon assembleDebug` を使用します。Actionsの成功した実行からもArtifactsの `quest-usbip-apk`、`quest-desktop-windows-x64` と `quest-relay-windows-x64` を取得できます。ローカルのassembleDebugは開発用のデバッグ署名です。中継は署名なしのユーザー空間CLIです。署名鍵が異なるAPKは上書きできません。通常の更新はmainの配布物を使用してください。
 
 ### 依存ソース
 

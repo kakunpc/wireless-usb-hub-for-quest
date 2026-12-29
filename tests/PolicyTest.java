@@ -13,6 +13,16 @@ public class PolicyTest {
         assert !Policy.pcAd("10.0.0.1",3242,"1","012","idle");
         assert !Policy.pcAd("10.0.0.1",3242,"2","012","unknown");
         String key="a".repeat(64), fake="b".repeat(64);
+        assert Policy.automatic(key,key,true,false);
+        assert !Policy.automatic(key,fake,true,false);
+        assert !Policy.automatic(key,key,false,false);
+        assert !Policy.automatic(key,key,true,true);
+        assert !Policy.automatic("","",true,false);
+        assert Policy.retry(true,false,false,false);
+        assert Policy.retry(true,false,true,true);
+        assert !Policy.retry(true,false,true,false);
+        assert !Policy.retry(true,true,true,true);
+        assert !Policy.retry(false,false,false,false);
         assert Policy.acceptKey(true,"",key,false);
         assert !Policy.acceptKey(true,key,fake,false);
         assert !Policy.acceptKey(true,key,key,true);
