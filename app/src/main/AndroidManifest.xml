@@ -30,6 +30,7 @@
             <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/tracker" />
         </activity-alias>
 
-        <service android:name=".UsbIpService" android:exported="false" />
+        <service android:name=".UsbIpService" android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
     </application>
 </manifest>
