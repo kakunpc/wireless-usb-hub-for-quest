@@ -1,6 +1,7 @@
 use quest_relay::{Codec, BLOCK, HEADER, RECORD};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -11,7 +12,7 @@ struct Stats {
     last: Instant,
     plain: u64,
     wire: u64,
-    cpu: Duration,
+    codec_time: Duration,
 }
 
 impl Stats {
@@ -23,13 +24,13 @@ impl Stats {
             last: start,
             plain: 0,
             wire: 0,
-            cpu: Duration::ZERO,
+            codec_time: Duration::ZERO,
         }
     }
     fn add(&mut self, plain: usize, wire: usize, elapsed: Duration) {
         self.plain += plain as u64;
         self.wire += wire as u64;
-        self.cpu += elapsed;
+        self.codec_time += elapsed;
         if self.last.elapsed().as_secs() >= 2 {
             self.report();
             self.last = Instant::now();
@@ -45,7 +46,7 @@ impl Stats {
                 self.wire,
                 100.0 * self.wire as f64 / self.plain as f64,
                 self.wire as f64 * 8e-6 / time,
-                self.cpu.as_secs_f64() * 1000.0
+                self.codec_time.as_secs_f64() * 1000.0
             );
         }
     }
@@ -89,8 +90,6 @@ fn send(mut output: &TcpStream, mut buf: &[u8]) -> io::Result<()> {
     }
     check(start)
 }
-
-use std::sync::atomic::{AtomicBool, Ordering};
 
 // Winsock shutdown does not always interrupt a read already in flight.
 fn idle_read(mut s: &TcpStream, buf: &mut [u8], stopped: &AtomicBool) -> io::Result<usize> {
@@ -139,6 +138,8 @@ fn download(
 ) -> io::Result<()> {
     let mut stats = Stats::new("Quest->PC decode");
     let mut decoder = Codec::new(method, false)?;
+    let mut window = Instant::now();
+    let (mut records, mut bytes) = (0usize, 0usize);
     let mut wire = [0; RECORD];
     let mut data = [0; BLOCK];
     loop {
@@ -151,6 +152,19 @@ fn download(
         fill(remote, &mut wire[HEADER..size], start)?;
         let begin = Instant::now();
         let n = decoder.decode(&wire[..size], &mut data)?;
+        if window.elapsed() >= Duration::from_secs(1) {
+            window = Instant::now();
+            records = 0;
+            bytes = 0;
+        }
+        records += 1;
+        bytes += n;
+        if records > 65536 || bytes > 256 * 1024 * 1024 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "tunnel receive rate exceeded",
+            ));
+        }
         stats.add(n, size, begin.elapsed());
         send(local, &data[..n])?;
     }

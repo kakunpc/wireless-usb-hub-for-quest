@@ -156,14 +156,24 @@ fn exercise(path: &str, method: i32) -> io::Result<Vec<u8>> {
             unlink[3] = 2;
             unlink[7] = 3;
             unlink[23] = 1;
-            cmds.extend_from_slice(&unlink);
             client.write_all(&cmds)?;
             for i in 1..=3 {
+                if i == 3 {
+                    client.write_all(&unlink)?;
+                }
                 let mut ret = [0; 48];
                 client.read_exact(&mut ret)?;
                 assert_eq!(ret[3], if i == 3 { 4 } else { 3 });
                 assert_eq!(ret[7], i);
+                assert_eq!(&ret[20..24], &[0; 4]);
                 transcript.extend_from_slice(&ret);
+                if i == 2 {
+                    assert_eq!(&ret[24..28], &40000u32.to_be_bytes());
+                    let mut body = vec![0; 40000];
+                    client.read_exact(&mut body)?;
+                    assert!(body.iter().all(|&x| x == 0x5a));
+                    transcript.extend_from_slice(&body);
+                }
             }
         }
         drop(client);

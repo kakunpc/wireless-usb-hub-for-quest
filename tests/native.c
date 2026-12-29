@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdarg.h>
 #include <sys/ioctl.h>
 static int fake_ioctl(int fd, unsigned long op, ...);
 #define ioctl fake_ioctl
@@ -6,9 +7,31 @@ static int fake_ioctl(int fd, unsigned long op, ...);
 #undef ioctl
 
 static int submits, discards, fixture;
+static int completions[2];
 static int fake_ioctl(int fd, unsigned long op, ...)
 {
-    if (fixture && op == USBDEVFS_SUBMITURB) { errno = EPIPE; return -1; }
+    if (fixture && (op == USBDEVFS_SUBMITURB || op == USBDEVFS_REAPURBNDELAY)) {
+        va_list a;
+        va_start(a,op);
+        if (op == USBDEVFS_SUBMITURB) {
+            struct usbdevfs_urb *u=va_arg(a,struct usbdevfs_urb *);
+            assert(u->buffer_length==40000);
+            if (u->endpoint & 128) memset(u->buffer,0x5a,40000);
+            else for (int i=0;i<40000;i++) assert(((uint8_t *)u->buffer)[i]==9);
+            u->actual_length=40000;
+            assert(send(completions[1],&u,sizeof(u),0)==sizeof(u));
+        } else {
+            struct usbdevfs_urb **out=va_arg(a,struct usbdevfs_urb **);
+            if (recv(fd,out,sizeof(*out),MSG_DONTWAIT)<0) {
+                va_end(a);
+                usleep(1000);
+                errno=EAGAIN;
+                return -1;
+            }
+        }
+        va_end(a);
+        return 0;
+    }
     if (op == USBDEVFS_SUBMITURB && ++submits == 2) { errno = ENOSPC; return -1; }
     if (op == USBDEVFS_DISCARDURB) discards++;
     return 0;
@@ -127,6 +150,8 @@ static int emulate(int method)
     usbdev d = { .fd=-1, .vid=0xbb4, .pid=0x321, .numif=1, .busid="1-2" };
     d.eptype[1] = d.eptype[17] = USBDEVFS_URB_TYPE_BULK;
     fixture = 1;
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,completions));
+    d.fd=completions[0];
     int server = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = { .sin_family=AF_INET, .sin_addr.s_addr=htonl(INADDR_LOOPBACK) };
     socklen_t len = sizeof(addr);
@@ -142,6 +167,7 @@ static int emulate(int method)
         assert(imported==i);
         close(s);
     }
+    close(completions[1]);
     close(server);
     return 0;
 }

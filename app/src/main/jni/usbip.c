@@ -93,6 +93,8 @@ static struct {
     uint8_t wire_in[Q_RECORD], wire_out[Q_RECORD], decoded[Q_BLOCK];
     size_t pos, available;
     int idle_ms;
+    int64_t second;
+    size_t records, bytes;
 } channel;
 
 static int64_t now_ms(void)
@@ -140,6 +142,13 @@ static int read_full(int s, void *buf, size_t n)
             if (!body || transfer(s, wire+Q_HEADER, body, 0, deadline)) return -1;
             channel.available = q_decode(channel.rx, wire, Q_HEADER+body, channel.decoded);
             if (!channel.available) return -1;
+            int64_t second = now_ms()/1000;
+            if (second != channel.second) {
+                channel.second = second;
+                channel.records = channel.bytes = 0;
+            }
+            channel.bytes += channel.available;
+            if (++channel.records > 65536 || channel.bytes > (256u << 20)) return -1;
             channel.pos = 0;
         }
         size_t k = n < channel.available ? n : channel.available;
